@@ -23,7 +23,8 @@ The `msw` cells are checked in `tests/parity.test.mjs` (fast, with a stub that r
 | `rpc` · `rpc` functions | ✅ | ⚠ | ⚠ | ⚠ |
 | `streams` · SSE (`streams`) | ✖ | ⚠ | ⚠ | ⚠ |
 | `passthrough-error` · `passthrough` and `error` | ✅ | ⚠ | ✅ | ✅ |
-| `latency` · latency (`latency`) | ✅ | ⚠ | ⚠ | ⚠ |
+| `binary-body` · binary passthrough bodies (`bodyBase64`, `bodyFile`) | ✅ | ⚠ | ⚠ | ✅ |
+| `latency` · latency (`latency` on endpoints and writes) | ✅ | ⚠ | ⚠ | ⚠ |
 | `diagnostic-headers` · diagnostic headers (`X-Total-Count`, `X-Atrezzo-*`) | ✅ | ✖ | ◐ | ◐ |
 | `response-headers` · response headers (endpoint and passthrough fixture) | ◐ | ✖ | ◐ | ✅ |
 
@@ -66,6 +67,8 @@ The `msw` cells are checked in `tests/parity.test.mjs` (fast, with a stub that r
 - **streams × prism** (different): the endpoint is not emitted and there is no 501: it answers 404
 - **streams × wiremock** (different): the endpoint is not emitted and there is no 501: it answers 404
 - **passthrough-error × supabase** (different): the adapter only emits SQL: neither the recorded fixture nor the declared error reaches PostgREST
+- **binary-body × supabase** (different): the adapter only emits SQL: the fixture bytes never reach PostgREST
+- **binary-body × prism** (different): OpenAPI examples are JSON/text: the example carries the base64 text, not the decoded bytes
 - **latency × supabase** (different): the latency is whatever Postgres takes
 - **latency × prism** (different): does not apply `latency`
 - **latency × wiremock** (different): has `fixedDelayMilliseconds`, but the generated mappings do not use it

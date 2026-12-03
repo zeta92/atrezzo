@@ -136,7 +136,8 @@ export function emit({ dataset, config, dir = '.', requests = [] }) {
       const hasBody = pt.hasBody ?? (pt.body !== null);
       const ext = typeof pt.body === 'string' && !/\bjson\b|\+json/i.test(pt.contentType ?? '') ? 'txt' : 'json';
       const bodyFile = p(dataset.scenario, base, `passthrough.${ext}`);
-      if (hasBody) {
+      const binary = pt.encoding === 'base64';
+      if (hasBody && !binary) {
         const content = ext === 'json' ? json(pt.body) : pt.body;
         files.push({ path: p(root, '__files', bodyFile), content });
       }
@@ -152,7 +153,8 @@ export function emit({ dataset, config, dir = '.', requests = [] }) {
             pt.headers,
             ep.headers,
           ),
-          ...(hasBody ? { bodyFileName: bodyFile } : {}),
+          // A binary fixture: WireMock decodes `base64Body` and answers the exact bytes.
+          ...(binary ? { base64Body: pt.body } : hasBody ? { bodyFileName: bodyFile } : {}),
         },
       };
       stubs += 1;

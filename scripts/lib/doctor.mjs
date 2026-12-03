@@ -1,6 +1,7 @@
 // Project inspection: stack detection (for init) and health report (doctor).
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { CONFIG_FILE, loadConfig, runtimeList } from './config.mjs';
 import { loadScenario } from './scenario.mjs';
@@ -42,13 +43,62 @@ function resolvable(dir, mod) {
   try { createRequire(join(dir, 'package.json')).resolve(mod); return true; } catch { return false; }
 }
 
+/** Node range atrezzo supports (README: "Node 22 or newer") and the majors CI runs (.github/workflows/test.yml). */
+export const NODE_SUPPORTED = { min: 22, tested: [22, 24] };
+
+/** The Node check: version, supported range and, outside it, what to do. */
+export function nodeCheck(version = process.versions.node) {
+  const major = Number(String(version).split('.')[0]);
+  const range = `supported: >= ${NODE_SUPPORTED.min}; CI tests ${NODE_SUPPORTED.tested.join(' and ')}`;
+  const label = `Node ${version} (${range})`;
+  if (!(major >= NODE_SUPPORTED.min)) {
+    return { level: 'error', label, detail: `atrezzo needs Node >= ${NODE_SUPPORTED.min} (node:test, fetch, import attributes); install Node ${NODE_SUPPORTED.tested.join(' or ')}` };
+  }
+  const newest = Math.max(...NODE_SUPPORTED.tested);
+  return { level: 'ok', label, detail: major > newest ? `newer than the versions CI tests (${NODE_SUPPORTED.tested.join(', ')}): expected to work, not covered by CI` : '' };
+}
+
+/** GET /__atrezzo/state on the port: the scenario name when an atrezzo serve answers, else null. */
+async function atrezzoOn(host, port) {
+  try {
+    const res = await fetch(`http://${host.includes(':') ? `[${host}]` : host}:${port}/__atrezzo/state`, { signal: AbortSignal.timeout(1000) });
+    const body = await res.json();
+    return res.ok && typeof body?.scenario === 'string' ? body.scenario : null;
+  } catch { return null; }
+}
+
+/**
+ * Can `serve` listen on host:port? Tries to bind it for a moment. Occupied ⇒ asks whether it is an
+ * atrezzo serve (and which scenario) and says what to do. `{ level, label, detail, code? }`.
+ */
+export async function checkPort(port, host = '127.0.0.1') {
+  const code = await new Promise((ok) => {
+    const srv = createServer();
+    srv.once('error', (e) => ok(e.code ?? e.message));
+    srv.listen(port, host, () => srv.close(() => ok(null)));
+  });
+  if (!code) return { level: 'ok', label: `port ${port} free on ${host}`, detail: 'atrezzo serve can listen there' };
+  if (code === 'EADDRINUSE') {
+    const scenario = await atrezzoOn(host, port);
+    if (scenario !== null) {
+      return { level: 'error', code, label: `port ${port} is in use on ${host} (EADDRINUSE) by atrezzo serve (scenario "${scenario}")`,
+        detail: `it is already running: reuse it (POST /__atrezzo/reset {"scenario":"<name>"} switches scenario), stop it, or pick another with --port <free port>` };
+    }
+    return { level: 'error', code, label: `port ${port} is in use on ${host} (EADDRINUSE) by a process that is not atrezzo serve`,
+      detail: `find it with: lsof -nP -iTCP:${port} -sTCP:LISTEN (or: ss -ltnp 'sport = :${port}'); stop it, or use --port <free port> / mock.port in atrezzo.config.json` };
+  }
+  if (code === 'EACCES') return { level: 'error', code, label: `port ${port} needs privileges on ${host} (EACCES)`, detail: 'use a port >= 1024 with --port or mock.port' };
+  if (code === 'EADDRNOTAVAIL') return { level: 'error', code, label: `host ${host} is not an address of this machine (EADDRNOTAVAIL)`, detail: 'use --host 127.0.0.1 (or another local address)' };
+  return { level: 'error', code, label: `port ${port} cannot be bound on ${host} (${code})`, detail: '' };
+}
+
 /** Returns { checks: [{ok, label, detail}], ok } — ok=false if any blocking check fails. */
 export function doctor(dir, { scenariosDir = null, fixturesDir = null } = {}) {
   const resolvedDir = resolve(dir);
   const checks = [];
   const add = (level, label, detail = '') => checks.push({ level, label, detail });
-  const major = Number(process.versions.node.split('.')[0]);
-  add(major >= 22 ? 'ok' : 'error', `Node ${process.versions.node}`, major >= 22 ? '' : 'Node >= 22 is required');
+  const node = nodeCheck();
+  add(node.level, node.label, node.detail);
 
   const info = detectProject(resolvedDir);
   add('info', `stack: ${info.stack}`, info.hasPackageJson ? `package manager: ${info.packageManager}` : 'no package.json');

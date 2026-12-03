@@ -6,7 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { AtrezzoError, EXIT } from './errors.mjs';
 import { parseYaml, YamlError } from './yaml.mjs';
 import { emitYaml } from './yaml-emit.mjs';
-import { normalizeScenario } from './scenario.mjs';
+import { childScenarioDoc, effectiveScenarioDoc, normalizeScenario } from './scenario.mjs';
 import { normalizeFixtureName, resolveFixturesDir, fixtureFilePath } from './passthrough.mjs';
 import { formatHeaders, isSecretHeader, isValidResponseHeaderValue, redact } from './headers.mjs';
 import { safeSearch } from './misses.mjs';
@@ -169,9 +169,12 @@ export async function recordEndpoint({
 
   const absScenario = resolve(cwd, scenarioFile);
   const { doc, isJson } = readScenarioDoc(absScenario);
-  const scenario = normalizeScenario(doc, absScenario);
+  // A child scenario (`extends`) is read as its effective document, so inherited endpoints (and their
+  // passthrough.fixture) count; --write puts back only the child's own delta (see childScenarioDoc).
+  const effective = JSON.parse(JSON.stringify(effectiveScenarioDoc(doc, absScenario)));
+  const scenario = normalizeScenario(JSON.parse(JSON.stringify(effective)), absScenario);
 
-  const rawEndpoints = Array.isArray(doc.endpoints) ? doc.endpoints : [];
+  const rawEndpoints = Array.isArray(effective.endpoints) ? effective.endpoints : [];
   const matchedRaw = rawEndpoints.find((ep) => {
     if (typeof ep?.path !== 'string') return false;
     return (ep.path.replace(/\/+$/, '') || '/') === cleanEndpoint;
@@ -254,11 +257,12 @@ export async function recordEndpoint({
         fixture: resolvedName,
       };
     } else {
-      if (!Array.isArray(doc.endpoints)) doc.endpoints = [];
-      doc.endpoints.push({ path: cleanEndpoint, passthrough: { fixture: resolvedName } });
+      if (!Array.isArray(effective.endpoints)) effective.endpoints = [];
+      effective.endpoints.push({ path: cleanEndpoint, passthrough: { fixture: resolvedName } });
     }
-    normalizeScenario(doc, absScenario);
-    const outText = isJson ? `${JSON.stringify(doc, null, 2)}\n` : emitYaml(doc);
+    normalizeScenario(JSON.parse(JSON.stringify(effective)), absScenario);
+    const outDoc = childScenarioDoc(doc, effective, absScenario);
+    const outText = isJson ? `${JSON.stringify(outDoc, null, 2)}\n` : emitYaml(outDoc);
     writeFileSync(absScenario, outText);
     updatedScenario = relative(cwd, absScenario) || absScenario;
   }

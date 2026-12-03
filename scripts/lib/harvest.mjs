@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { AtrezzoError, EXIT } from './errors.mjs';
 import { parseYaml } from './yaml.mjs';
 import { emitYaml } from './yaml-emit.mjs';
-import { loadScenario, normalizeScenario } from './scenario.mjs';
+import { childScenarioDoc, effectiveScenarioDoc, loadScenario, normalizeScenario } from './scenario.mjs';
 import { entityFields, generateWorld, irregularPlural, singularize, templateFor } from './world.mjs';
 import { createMockServer } from './serve.mjs';
 import { isMutation, isSecretParam, missKey } from './misses.mjs';
@@ -858,7 +858,11 @@ export async function runHarvest({
   // Validate the starting scenario strictly first.
   const initialNormalized = loadScenario(absScenario);
   const { doc: rawDoc, isJson } = readRawScenario(absScenario);
-  const workingDoc = JSON.parse(JSON.stringify(rawDoc));
+  // Harvest works on the effective document: a child scenario (`extends`) brings its parent's world
+  // and endpoints, so inherited routes are not gaps and the inference sees inherited entities. The
+  // mock's temporary copy is that effective document (flattened: the parent is not next to it); what
+  // is written back (or previewed) is only the child's own delta, `extends` kept (childScenarioDoc).
+  const workingDoc = JSON.parse(JSON.stringify(effectiveScenarioDoc(rawDoc, absScenario)));
   if (!isObj(workingDoc.world)) workingDoc.world = {};
   if (!Array.isArray(workingDoc.endpoints)) workingDoc.endpoints = [];
 
@@ -1074,7 +1078,8 @@ export async function runHarvest({
     if (t.status === 'pending' && t.idx > 0) settleTrial(t, 'unsettled');
   }
 
-  const outputText = isJson ? `${JSON.stringify(workingDoc, null, 2)}\n` : emitYaml(workingDoc);
+  const outputDoc = childScenarioDoc(rawDoc, workingDoc, absScenario);
+  const outputText = isJson ? `${JSON.stringify(outputDoc, null, 2)}\n` : emitYaml(outputDoc);
   let written = null;
   let tempFile = null;
   if (write) {
@@ -1099,7 +1104,7 @@ export async function runHarvest({
     mutations: [...mutations.values()],
     uninferrable: [...new Set(globalNotes)],
     ...(storageSummary ? { storage: storageSummary } : {}),
-    scenario: workingDoc,
+    scenario: outputDoc,
     yaml: outputText,
     written,
     tempFile,

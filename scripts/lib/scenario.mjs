@@ -1,10 +1,12 @@
 // Strict parsing/validation of scenario and flow files.
 // Every error names the field and the reason.
-import { readFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parseYaml, YamlError } from './yaml.mjs';
 import { AtrezzoError } from './errors.mjs';
-import { templateFor, entityFields, firstValueList, valueListFields, RENAMED_TEMPLATES } from './world.mjs';
+import { templateFor, entityFields, firstValueList, valueListFields, RENAMED_TEMPLATES, drawUuid } from './world.mjs';
+import { createRng } from './prng.mjs';
 import { parseHeaders, parseResponseHeaders } from './headers.mjs';
 import { parseStorage } from './storage.mjs';
 import { FORBIDDEN_PATH_SEGMENTS, normalizeFixtureName, resolvePassthroughs } from './passthrough.mjs';
@@ -38,6 +40,206 @@ function readYaml(file, what) {
     if (e instanceof YamlError) throw new AtrezzoError(e.message);
     throw e;
   }
+}
+
+// ---------- relative dates (`now+2d`) ----------
+
+const RELATIVE_DATE = /^now((?:[+-]\d+[smhdw])+)$/;
+const UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+
+/**
+ * `now+2d`, `now-3h`, `now+1w-12h` ⇒ ISO 8601 UTC (`toISOString()`, with milliseconds) relative to
+ * `nowMs`; units s · m (minutes) · h · d (24 h, no DST) · w. Anything else ⇒ null (a literal string,
+ * bare `now` included). `undefined` when the result is outside the Date range.
+ */
+export function resolveRelativeDate(value, nowMs) {
+  const m = typeof value === 'string' ? RELATIVE_DATE.exec(value) : null;
+  if (!m) return null;
+  let ms = nowMs;
+  for (const [, sign, n, unit] of m[1].matchAll(/([+-])(\d+)([smhdw])/g)) ms += (sign === '-' ? -1 : 1) * Number(n) * UNIT_MS[unit];
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+// Free text and the anchors themselves are never rewritten.
+const NO_RELATIVE_KEYS = new Set(['name', 'description', 'extends', 'now']);
+
+/** A copy of the scenario document with every relative-date string value resolved (map keys untouched). */
+function resolveRelativeDates(value, nowMs, path, issues) {
+  if (typeof value === 'string') {
+    const r = resolveRelativeDate(value, nowMs);
+    if (r === undefined) { issues.add(path, `relative date ${JSON.stringify(value)} is outside the representable date range`); return value; }
+    return r ?? value;
+  }
+  if (Array.isArray(value)) return value.map((v, i) => resolveRelativeDates(v, nowMs, `${path}[${i}]`, issues));
+  if (isObj(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = !path && NO_RELATIVE_KEYS.has(k) ? v : resolveRelativeDates(v, nowMs, path ? `${path}.${k}` : k, issues);
+    return out;
+  }
+  return value;
+}
+
+// ---------- inheritance (`extends`) ----------
+
+const extendsError = (file, reason) => new AtrezzoError(`${file}: invalid scenario`, { issues: [`field "extends": ${reason}`] });
+
+/** The parent file `extends: <value>` names: a relative path, or a scenario of the same folder (file name, then `name:`). */
+function findParent(value, file) {
+  const dir = dirname(file);
+  if (value.includes('/') || /\.(ya?ml|json)$/i.test(value)) {
+    const target = resolve(dir, value);
+    if (!existsSync(target)) throw extendsError(file, `parent scenario "${value}" not found (looked for ${target})`);
+    return target;
+  }
+  const tried = ['.yaml', '.yml', '.json'].map((ext) => join(dir, `${value}${ext}`));
+  const direct = tried.find((f) => existsSync(f));
+  if (direct) return direct;
+  for (const f of readdirSync(dir).filter((x) => /\.(ya?ml|json)$/i.test(x)).sort()) {
+    try {
+      const doc = readYaml(join(dir, f), 'scenario');
+      if (isObj(doc) && doc.name === value) return join(dir, f);
+    } catch { /* an unreadable sibling is reported when it is loaded itself */ }
+  }
+  throw extendsError(file, `parent scenario "${value}" not found (looked for ${tried.join(', ')} and for a scenario with name: ${value} in ${dir})`);
+}
+
+/**
+ * Child over parent. Maps merge key by key (recursively); a `null` deletes the key; scalars and
+ * lists replace, except the root `endpoints` list, merged by `path` (a child entry deep-merges into
+ * the inherited one, `{ path, remove: true }` drops it, a new path is appended).
+ */
+function mergeScenarioDocs(parent, child, file, root = true) {
+  const out = { ...parent };
+  for (const [k, v] of Object.entries(child)) {
+    if (v === null) delete out[k];
+    else if (root && k === 'endpoints' && Array.isArray(v) && Array.isArray(out[k])) out[k] = mergeEndpoints(out[k], v, file);
+    else if (isObj(v) && isObj(out[k])) out[k] = mergeScenarioDocs(out[k], v, file, false);
+    else out[k] = v;
+  }
+  return out;
+}
+
+function mergeEndpoints(parentList, childList, file) {
+  const out = [...parentList];
+  childList.forEach((ep, i) => {
+    const at = isObj(ep) && typeof ep.path === 'string' ? out.findIndex((p) => isObj(p) && p.path === ep.path) : -1;
+    if (isObj(ep) && ep.remove !== undefined) {
+      if (ep.remove !== true || Object.keys(ep).some((k) => k !== 'path' && k !== 'remove')) {
+        throw new AtrezzoError(`${file}: invalid scenario`, { issues: [`field "endpoints[${i}].remove": only { path, remove: true } removes an inherited endpoint`] });
+      }
+      if (at === -1) throw new AtrezzoError(`${file}: invalid scenario`, { issues: [`field "endpoints[${i}].remove": no inherited endpoint with path ${JSON.stringify(ep.path)}`] });
+      out.splice(at, 1);
+    } else if (at === -1) out.push(ep);
+    else out[at] = mergeScenarioDocs(out[at], ep, file, false);
+  });
+  return out;
+}
+
+/** The effective document of a scenario file: its `extends` chain resolved, parent first. */
+function resolveScenarioDoc(file, chain = []) {
+  const abs = resolve(file);
+  if (chain.includes(abs)) {
+    throw extendsError(chain[0], `inheritance cycle ${[...chain.slice(chain.indexOf(abs)), abs].map((f) => basename(f)).join(' → ')}`);
+  }
+  return resolveDocAt(readYaml(abs, 'scenario'), abs, chain);
+}
+
+/** What `doc` (read from `abs`) inherits: its parent's effective document without `name`, or null. */
+function inheritedOf(doc, abs, chain) {
+  if (!isObj(doc) || doc.extends === undefined) return null;
+  if (typeof doc.extends !== 'string' || !doc.extends.trim()) throw extendsError(abs, `must be a scenario name or a relative path (got ${typeName(doc.extends)})`);
+  const parent = resolveScenarioDoc(findParent(doc.extends.trim(), abs), [...chain, abs]);
+  if (!isObj(parent)) return null; // normalizeScenario reports the parent's shape when loaded alone
+  const { name: _n, ...inherited } = parent; // the name is never inherited
+  return inherited;
+}
+
+function resolveDocAt(doc, abs, chain) {
+  const inherited = inheritedOf(doc, abs, chain);
+  if (!inherited) return doc;
+  const { extends: _e, ...own } = doc;
+  return mergeScenarioDocs(inherited, own, abs);
+}
+
+/**
+ * The effective document of an in-memory scenario document that lives (or will live) at `file`:
+ * its `extends` resolved against `file`'s folder. A document without `extends` is returned as is.
+ * For tools that read the raw file (`record`, `harvest`) and must see inherited keys.
+ */
+export function effectiveScenarioDoc(doc, file) {
+  return resolveDocAt(doc, resolve(file), []);
+}
+
+const cloneDoc = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+
+/**
+ * The child value `c'` such that merging the parent value `p` with it gives `b`, starting from the
+ * child's current value `c` (its keys and order are kept where they still hold). Keys equal to the
+ * parent's are not copied; a key the parent has and `b` lacks becomes `null` (delete).
+ */
+function overrideFor(c, p, b, root = false) {
+  if (!isObj(b) || !isObj(p)) return cloneDoc(b);
+  const cm = isObj(c) ? c : {};
+  const value = (k) => (root && k === 'endpoints' && Array.isArray(b[k]) && Array.isArray(p[k])
+    ? endpointsOverride(cm[k], p[k], b[k])
+    : overrideFor(cm[k], p[k], b[k]));
+  const out = {};
+  for (const k of Object.keys(cm)) {
+    if (root && k === 'extends') out[k] = cm[k];
+    else if (Object.hasOwn(b, k)) out[k] = value(k);
+    else if (Object.hasOwn(p, k)) out[k] = null;
+  }
+  for (const k of Object.keys(b)) {
+    if (Object.hasOwn(out, k) || (Object.hasOwn(p, k) && isDeepStrictEqual(p[k], b[k]))) continue;
+    out[k] = value(k);
+  }
+  for (const k of Object.keys(p)) if (!Object.hasOwn(b, k) && !Object.hasOwn(out, k)) out[k] = null;
+  return out;
+}
+
+/** The root `endpoints` override (merged by `path`): child entries kept in order, then new ones, then removals. */
+function endpointsOverride(cList, pList, bList) {
+  const at = (list, path) => list.find((e) => isObj(e) && e.path === path);
+  const entry = (c, p, b) => (p ? { path: b.path, ...overrideFor(c, p, b) } : cloneDoc(b));
+  const out = [];
+  const done = new Set();
+  for (const c of Array.isArray(cList) ? cList : []) {
+    if (!isObj(c) || typeof c.path !== 'string' || done.has(c.path)) continue;
+    done.add(c.path);
+    const p = at(pList, c.path);
+    const b = at(bList, c.path);
+    if (!b) { if (p) out.push({ path: c.path, remove: true }); continue; }
+    out.push(entry(c.remove !== undefined ? undefined : c, p, b));
+  }
+  for (const b of bList) {
+    if (!isObj(b) || typeof b.path !== 'string') { out.push(cloneDoc(b)); continue; }
+    if (done.has(b.path)) continue;
+    done.add(b.path);
+    const p = at(pList, b.path);
+    if (!p || !isDeepStrictEqual(p, b)) out.push(entry(undefined, p, b));
+  }
+  for (const p of pList) {
+    if (isObj(p) && typeof p.path === 'string' && !done.has(p.path)) { done.add(p.path); out.push({ path: p.path, remove: true }); }
+  }
+  return out;
+}
+
+/**
+ * Rewrite a child scenario so that it resolves to `effective`: `child` is the raw document at `file`
+ * (with `extends`), `effective` the document a tool changed after resolving it. Only the child's own
+ * delta over its parent is written (`extends` kept, the parent never touched). A document without
+ * `extends` is its own effective document, so `effective` is returned as is.
+ */
+export function childScenarioDoc(child, effective, file) {
+  const abs = resolve(file);
+  const inherited = inheritedOf(child, abs, []);
+  if (!inherited) return effective;
+  const out = overrideFor(child, inherited, effective, true);
+  if (!isDeepStrictEqual(resolveDocAt(out, abs, []), effective)) {
+    throw new AtrezzoError(`${file}: the change cannot be written as an override of the parent scenario "${child.extends}"; edit the files by hand`);
+  }
+  return out;
 }
 
 // ---------- expectations (shared by scenario and flow) ----------
@@ -99,9 +301,23 @@ const isValidIntId = (v) => Number.isSafeInteger(v) && v >= 1;
  * `ids`: explicit row ids for an entity. Length must match `total`; every value is either a
  * 1..200 URL-unreserved ASCII string (excluding "." and "..") or a safe positive integer, all unique and of one type.
  */
-function normalizeIds(rawIds, total, f, issues) {
+function normalizeIds(rawIds, total, f, issues, { seed = null, entity = null } = {}) {
+  // `ids: uuid`: one v4-shaped UUID per row from the dedicated stream `ids:<entity>`, so the same
+  // seed always gives the same keys (and no other stream moves). Resolved here into the explicit
+  // list, so foreign keys, `auth.user.id` and every runtime see plain declared string ids.
+  if (rawIds === 'uuid') {
+    if (!isInt(total) || total < 0 || !isInt(seed) || seed < 0) return null; // reported on total/seed
+    const rng = createRng(seed, `ids:${entity}`);
+    const seen = new Set();
+    const out = [];
+    while (out.length < total) {
+      const id = drawUuid(rng);
+      if (!seen.has(id)) { seen.add(id); out.push(id); }
+    }
+    return out;
+  }
   if (!Array.isArray(rawIds)) {
-    issues.add(f, `must be a list of explicit ids (strings or integers >= 1); got ${typeName(rawIds)}`);
+    issues.add(f, `must be a list of explicit ids (strings or integers >= 1) or "uuid"; got ${typeName(rawIds)}${typeof rawIds === 'string' ? ` ${JSON.stringify(rawIds)}` : ''}`);
     return null;
   }
   let ok = true;
@@ -590,7 +806,7 @@ function validateConditionals(spec, f, byName, issues) {
   for (const [k] of condEntries) checkCycle(k, []);
 }
 
-function normalizeWorld(world, issues) {
+function normalizeWorld(world, issues, seed = null) {
   if (!isObj(world)) { issues.add('world', `required; must be a map entity: count (got ${typeName(world)})`); return []; }
   const names = Object.keys(world);
   if (!names.length) { issues.add('world', 'must declare at least one entity'); return []; }
@@ -615,7 +831,7 @@ function normalizeWorld(world, issues) {
     else spec.count = raw.total;
 
     if (raw.ids !== undefined) {
-      const ids = normalizeIds(raw.ids, raw.total, `${f}.ids`, issues);
+      const ids = normalizeIds(raw.ids, raw.total, `${f}.ids`, issues, { seed, entity: name });
       if (ids !== null) spec.ids = ids;
     }
 
@@ -1777,10 +1993,11 @@ function normalizeWriteCases(rawCases, method, path, paramNames, f, byName, auth
   rawCases.forEach((rawCase, i) => {
     const cf = `${cfRoot}[${i}]`;
     if (!isObj(rawCase)) {
-      issues.add(cf, `must be a map { when, expect, mutate }; got ${typeName(rawCase)}`);
+      issues.add(cf, `must be a map { when, expect, mutate, latency }; got ${typeName(rawCase)}`);
       return;
     }
-    issues.unknownKeys(rawCase, ['when', 'expect', 'mutate'], cf);
+    issues.unknownKeys(rawCase, ['when', 'expect', 'mutate', 'latency'], cf);
+    const caseLatency = parseWriteLatency(rawCase.latency, `${cf}.latency`, issues);
 
     let when = null;
     if (!isObj(rawCase.when) || !Object.keys(rawCase.when).length) {
@@ -1842,10 +2059,21 @@ function normalizeWriteCases(rawCases, method, path, paramNames, f, byName, auth
       const normCase = { when, expect };
       if (params.length) normCase.params = params;
       if (mutate) normCase.mutate = mutate;
+      if (caseLatency !== undefined) normCase.latency = caseLatency; // only when declared: hash unchanged
       out.push(normCase);
     }
   });
   return out;
+}
+
+/** `latency:` on a write rule or case: integer ms `0..MAX_LATENCY` (the endpoint `latency` rule). */
+function parseWriteLatency(raw, f, issues) {
+  if (raw === undefined) return undefined;
+  if (!isInt(raw) || raw < 0 || raw > MAX_LATENCY) {
+    issues.add(f, `must be an integer between 0 and ${MAX_LATENCY} (milliseconds); got ${JSON.stringify(raw)}`);
+    return undefined;
+  }
+  return raw;
 }
 
 function normalizeWrites(rawWrites, world, auth, authDeclared, issues, endpoints = []) {
@@ -1888,10 +2116,11 @@ function normalizeWrites(rawWrites, world, auth, authDeclared, issues, endpoints
     seen.add(shapeKey);
 
     if (!isObj(rawRule)) {
-      issues.add(f, `must be a map { expect, mutate, cases }; got ${typeName(rawRule)}`);
+      issues.add(f, `must be a map { expect, mutate, cases, latency }; got ${typeName(rawRule)}`);
       continue;
     }
-    issues.unknownKeys(rawRule, ['expect', 'mutate', 'cases'], f);
+    issues.unknownKeys(rawRule, ['expect', 'mutate', 'cases', 'latency'], f);
+    const latency = parseWriteLatency(rawRule.latency, `${f}.latency`, issues);
     const hasFallback = rawRule.expect !== undefined || rawRule.mutate !== undefined;
     const hasCases = rawRule.cases !== undefined;
     if (!hasFallback && !hasCases) {
@@ -1938,6 +2167,7 @@ function normalizeWrites(rawWrites, world, auth, authDeclared, issues, endpoints
     if (mutate) norm.mutate = mutate;
     if (mutate && inferredFrom) norm.inferred = inferredFrom; // the GET endpoint the entity came from
     if (cases?.length) norm.cases = cases; // only when declared: keeps scenario hashes stable
+    if (latency !== undefined) norm.latency = latency; // same: absent unless declared
     out.push(norm);
   }
   return out;
@@ -1994,10 +2224,10 @@ function normalizeStreams(rawStreams, endpoints, issues) {
     if (collision) issues.add(f, collision);
 
     if (!isObj(rawCfg)) {
-      issues.add(f, `must be a map { interval, events, loop }; got ${typeName(rawCfg)}`);
+      issues.add(f, `must be a map { interval, events, loop, count, retry, delay }; got ${typeName(rawCfg)}`);
       continue;
     }
-    issues.unknownKeys(rawCfg, ['interval', 'events', 'loop'], f);
+    issues.unknownKeys(rawCfg, ['interval', 'events', 'loop', 'count', 'retry', 'delay'], f);
 
     let intervalOk = false;
     if (rawCfg.interval === undefined) {
@@ -2023,8 +2253,28 @@ function normalizeStreams(rawStreams, endpoints, issues) {
       else loop = rawCfg.loop;
     }
 
-    if (!collision && intervalOk && eventsOk) {
-      out.push({ path, interval: rawCfg.interval, events: rawCfg.events, loop });
+    // `count`: a finite stream of exactly N events (cycling through `events`), then the response ends.
+    // `retry`: the SSE reconnection hint, sent once as `retry: <ms>` before any event.
+    // `delay`: ms before the first event (default: one `interval`, the pre-existing timing).
+    const optional = {};
+    let optionalOk = true;
+    const intOpt = (key, min, reason) => {
+      if (rawCfg[key] === undefined) return;
+      if (!isInt(rawCfg[key]) || rawCfg[key] < min || rawCfg[key] > MAX_STREAM_INTERVAL) {
+        issues.add(`${f}.${key}`, `${reason} and <= ${MAX_STREAM_INTERVAL}; got ${JSON.stringify(rawCfg[key])}`);
+        optionalOk = false;
+      } else optional[key] = rawCfg[key];
+    };
+    intOpt('count', 1, 'must be an integer >= 1 (events emitted before the stream closes)');
+    intOpt('retry', 0, 'must be an integer >= 0 (milliseconds, the SSE "retry:" field)');
+    intOpt('delay', 0, 'must be an integer >= 0 (milliseconds before the first event)');
+    if (optional.count !== undefined && loop) {
+      issues.add(`${f}.count`, 'cannot be combined with loop: true (count makes the stream finite)');
+      optionalOk = false;
+    }
+
+    if (!collision && intervalOk && eventsOk && optionalOk) {
+      out.push({ path, interval: rawCfg.interval, events: rawCfg.events, loop, ...optional }); // optional keys only when declared: hash unchanged
     }
   }
   return out;
@@ -2091,12 +2341,14 @@ function normalizeRpc(rawRpc, writes, issues) {
 
 // ---------- scenario ----------
 
-export const SCENARIO_KEYS = ['name', 'description', 'seed', 'now', 'auth', 'world', 'endpoints', 'writes', 'rpc', 'streams', 'entry', 'path', 'expect'];
+export const SCENARIO_KEYS = ['name', 'extends', 'description', 'seed', 'now', 'auth', 'world', 'endpoints', 'writes', 'rpc', 'streams', 'entry', 'path', 'expect'];
 
 export function normalizeScenario(doc, file = '<scenario>') {
   const issues = new Issues();
   if (!isObj(doc)) throw new AtrezzoError(`${file}: a scenario must be a YAML map (got ${typeName(doc)})`);
   issues.unknownKeys(doc, SCENARIO_KEYS);
+  // `extends` is resolved by loadScenario (it needs the file's folder); a raw document cannot carry it.
+  if (doc.extends !== undefined) issues.add('extends', 'is resolved when the scenario is loaded from a file (loadScenario / atrezzo world / serve), not in a raw document');
   if (typeof doc.name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(doc.name)) issues.add('name', 'required; lowercase letters, digits and hyphens (kebab-case)');
   if (!isInt(doc.seed) || doc.seed < 0) issues.add('seed', `required; integer >= 0 (got ${JSON.stringify(doc.seed)})`);
   let now = DEFAULT_NOW;
@@ -2105,8 +2357,10 @@ export function normalizeScenario(doc, file = '<scenario>') {
     if (Number.isNaN(ms)) issues.add('now', 'must be an ISO 8601 date, e.g. 2025-01-15T09:00:00Z');
     else now = new Date(ms).toISOString();
   }
+  // Relative dates resolve against the scenario clock, before anything reads the values.
+  doc = resolveRelativeDates(doc, Date.parse(now), '', issues);
   const allPassthrough = Array.isArray(doc.endpoints) && doc.endpoints.length > 0 && doc.endpoints.every((ep) => isObj(ep) && ep.passthrough !== undefined);
-  const world = doc.world === undefined && allPassthrough ? [] : normalizeWorld(doc.world, issues);
+  const world = doc.world === undefined && allPassthrough ? [] : normalizeWorld(doc.world, issues, doc.seed);
   const auth = normalizeAuth(doc.auth, world, issues);
   const endpoints = normalizeEndpoints(doc.endpoints, world, auth, doc.auth !== undefined, issues);
   const writes = normalizeWrites(doc.writes, world, auth, doc.auth !== undefined, issues, endpoints);
@@ -2146,7 +2400,7 @@ export function normalizeScenario(doc, file = '<scenario>') {
 }
 
 export function loadScenario(file, { fixturesDir = null, checkFixtures = true } = {}) {
-  const scenario = normalizeScenario(readYaml(file, 'scenario'), file);
+  const scenario = normalizeScenario(resolveScenarioDoc(file), file);
   if (checkFixtures) {
     const resolved = resolvePassthroughs(scenario, { scenarioFile: file, fixturesDir });
     if (Object.keys(resolved).length) {
@@ -2180,7 +2434,9 @@ export function loadFlow(file) {
   const doc = readYaml(file, 'flow');
   const issues = new Issues();
   if (!isObj(doc)) throw new AtrezzoError(`${file}: a flow must be a YAML map`);
-  issues.unknownKeys(doc, ['scenario', 'base_url', 'headers', 'storage', 'viewport', 'click_timeout', 'clock', 'steps']);
+  issues.unknownKeys(doc, ['scenario', 'base_url', 'headers', 'storage', 'viewport', 'click_timeout', 'clock', 'dom', 'steps']);
+  // `dom: false`: the screen has no DOM (a native app); selector-only assertions are skipped, never passed.
+  if (doc.dom !== undefined && typeof doc.dom !== 'boolean') issues.add('dom', 'must be true or false (false = no DOM: selector-only assertions are skipped, as with verify --no-dom)');
   if (doc.scenario !== undefined && typeof doc.scenario !== 'string') issues.add('scenario', 'path to the scenario YAML (relative to the flow); omit it only to verify a real app without a mock');
   if (doc.base_url !== undefined && typeof doc.base_url !== 'string') issues.add('base_url', 'must be a URL');
   if (!Array.isArray(doc.steps) || !doc.steps.length) issues.add('steps', 'required; a list with at least one step');
@@ -2286,7 +2542,9 @@ export function loadFlow(file) {
     } else if (!names.includes(e.data.request)) issues.add(`steps[${i}].expect[${j}].data.request`, `"${e.data.request}" is not in the step requests (${names.join(', ') || 'none'})`);
   }));
   if (issues.list.length) throw new AtrezzoError(`${file}: invalid flow`, { issues: issues.list });
-  return { file, scenarioFile, scenario, baseUrl: doc.base_url ?? null, headers, storage, viewport, clickTimeout, clock: flowClock, steps };
+  const out = { file, scenarioFile, scenario, baseUrl: doc.base_url ?? null, headers, storage, viewport, clickTimeout, clock: flowClock, steps };
+  if (doc.dom !== undefined) out.dom = doc.dom;
+  return out;
 }
 
 export function scenarioNameFromFile(file) {
