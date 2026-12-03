@@ -192,9 +192,19 @@ export const CAPABILITIES = [
     }
   },
   {
+    id: 'binary-body',
+    label: 'binary passthrough bodies (`bodyBase64`, `bodyFile`)',
+    present: (s) => Object.values(s._passthrough ?? {}).some((pt) => pt?.encoding === 'base64'),
+    states: { msw: 'same', supabase: 'different', prism: 'different', wiremock: 'same' },
+    notes: {
+      supabase: 'the adapter only emits SQL: the fixture bytes never reach PostgREST',
+      prism: 'OpenAPI examples are JSON/text: the example carries the base64 text, not the decoded bytes'
+    }
+  },
+  {
     id: 'latency',
-    label: 'latency (`latency`)',
-    present: (s) => anyEndpoint(s, (ep) => ep.latency !== undefined),
+    label: 'latency (`latency` on endpoints and writes)',
+    present: (s) => anyEndpoint(s, (ep) => ep.latency !== undefined) || (s.writes ?? []).some((w) => w.latency !== undefined || (w.cases ?? []).some((c) => c.latency !== undefined)),
     states: { msw: 'same', supabase: 'different', prism: 'different', wiremock: 'different' },
     notes: {
       supabase: 'the latency is whatever Postgres takes',
@@ -296,6 +306,7 @@ export const KEY_COVERAGE = {
 /** Every scenario-level key (`SCENARIO_KEYS`): its capability, or `core` when every runtime reproduces it. */
 export const SCENARIO_KEY_COVERAGE = {
   name: 'core',
+  extends: 'core',
   description: 'core',
   seed: 'core',
   now: 'core',

@@ -634,7 +634,18 @@ export function createEngine(dataset) {
     });
   }
 
+  /**
+   * A declared write. `latency` (ms) rides on the answer when the rule or the matched case declares
+   * it (the case wins); the runtime waits it (`serve`, the msw handlers), the engine never sleeps.
+   */
   function handleWrite(wMatch, pathname, body) {
+    const picked = {};
+    const res = answerWrite(wMatch, pathname, body, picked);
+    const ms = picked.case?.latency ?? wMatch.w.latency;
+    return ms === undefined || !res ? res : { ...res, latency: ms };
+  }
+
+  function answerWrite(wMatch, pathname, body, picked) {
     const { w, params } = wMatch;
     if (body !== undefined && body !== null && (typeof body !== 'object' || Array.isArray(body))) {
       return json(400, { error: 'request body must be a JSON object' });
@@ -645,6 +656,7 @@ export function createEngine(dataset) {
     if (w.cases?.length) {
       for (const c of w.cases) {
         if (matchesCaseWhen(payload, c.when)) {
+          picked.case = c;
           selected = { expect: c.expect, mutate: c.mutate ?? null, params: c.params ?? [] };
           break;
         }
@@ -865,6 +877,8 @@ export function createEngine(dataset) {
         ),
         body: hasBody ? pt.body : null,
         hasBody,
+        // A binary fixture: `body` is base64 and each runtime sends the decoded bytes.
+        ...(pt.encoding === 'base64' ? { encoding: 'base64' } : {}),
       };
     }
     // A parameterised path (`/projects/:project_id/tasks`) only sees the rows its parameters name.

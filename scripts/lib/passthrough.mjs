@@ -296,6 +296,11 @@ export function loadFixture(fixturesDir, fixtureName, endpointPath = '<endpoint>
   if (!Number.isInteger(doc.status) || doc.status < 100 || doc.status > 599) {
     throw new AtrezzoError(`passthrough fixture "${fixtureName}" (${filePath}): "status" must be an integer HTTP status (100..599)`, { exitCode: EXIT.INVALID });
   }
+  const bodyKeys = ['body', 'bodyBase64', 'bodyFile'].filter((k) => Object.hasOwn(doc, k));
+  if (bodyKeys.length > 1) {
+    throw new AtrezzoError(`passthrough fixture "${fixtureName}" (${filePath}): use only one of "body", "bodyBase64" or "bodyFile" (got ${bodyKeys.join(', ')})`, { exitCode: EXIT.INVALID });
+  }
+  if (bodyKeys[0] === 'bodyBase64' || bodyKeys[0] === 'bodyFile') return loadBinaryFixture(doc, fixturesDir, fixtureName, filePath);
   if (Object.hasOwn(doc, 'hasBody') && typeof doc.hasBody !== 'boolean') {
     throw new AtrezzoError(`passthrough fixture "${fixtureName}" (${filePath}): "hasBody" must be a boolean`, { exitCode: EXIT.INVALID });
   }
@@ -331,6 +336,52 @@ export function loadFixture(fixturesDir, fixtureName, endpointPath = '<endpoint>
     hasBody,
     body,
   };
+  if (headers !== undefined) fixture.headers = headers;
+  return fixture;
+}
+
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * A binary fixture: `bodyBase64` (canonical base64, no whitespace) or `bodyFile` (raw bytes in a
+ * file inside the fixtures directory). Resolved to `{ body: <base64>, encoding: 'base64' }` so the
+ * dataset stays JSON and every runtime decodes the same bytes; `serve` never JSON-stringifies it.
+ */
+function loadBinaryFixture(doc, fixturesDir, fixtureName, filePath) {
+  const where = `passthrough fixture "${fixtureName}" (${filePath})`;
+  if (Object.hasOwn(doc, 'hasBody') && doc.hasBody !== true) {
+    throw new AtrezzoError(`${where}: a binary fixture always has a body ("hasBody" can only be true)`, { exitCode: EXIT.INVALID });
+  }
+  let b64;
+  if (Object.hasOwn(doc, 'bodyBase64')) {
+    if (typeof doc.bodyBase64 !== 'string' || !CANONICAL_BASE64.test(doc.bodyBase64)) {
+      throw new AtrezzoError(`${where}: "bodyBase64" must be canonical base64 (A-Z a-z 0-9 + /, "=" padding, no whitespace or URL-safe alphabet)`, { exitCode: EXIT.INVALID });
+    }
+    b64 = doc.bodyBase64;
+  } else {
+    if (typeof doc.bodyFile !== 'string' || !doc.bodyFile.trim()) {
+      throw new AtrezzoError(`${where}: "bodyFile" must be a file name relative to the fixtures directory`, { exitCode: EXIT.INVALID });
+    }
+    const root = resolve(fixturesDir);
+    const target = resolve(root, doc.bodyFile);
+    if (isAbsolute(doc.bodyFile) || (target !== root && !target.startsWith(root + sep)) || target === root) {
+      throw new AtrezzoError(`${where}: "bodyFile" must stay inside the fixtures directory ${root} (got ${JSON.stringify(doc.bodyFile)})`, { exitCode: EXIT.INVALID });
+    }
+    let bytes;
+    try { bytes = readFileSync(target); } catch (e) {
+      throw new AtrezzoError(`${where}: "bodyFile" ${target} ${e.code === 'ENOENT' ? 'does not exist' : `cannot be read: ${e.message}`}`, { exitCode: EXIT.INVALID });
+    }
+    b64 = bytes.toString('base64');
+  }
+  const ct = doc.contentType ?? doc['content-type'] ?? 'application/octet-stream';
+  if (typeof ct !== 'string') throw new AtrezzoError(`${where}: "contentType" must be a string`, { exitCode: EXIT.INVALID });
+  let headers;
+  if (Object.hasOwn(doc, 'headers')) {
+    const issuesList = [];
+    headers = parseResponseHeaders(doc.headers, 'headers', { add(field, reason) { issuesList.push(`field "${field}": ${reason}`); } });
+    if (issuesList.length) throw new AtrezzoError(`${where}: invalid "headers"`, { exitCode: EXIT.INVALID, issues: issuesList });
+  }
+  const fixture = { status: doc.status, contentType: ct, hasBody: true, body: b64, encoding: 'base64' };
   if (headers !== undefined) fixture.headers = headers;
   return fixture;
 }
@@ -436,6 +487,15 @@ export function resolvePassthroughs(scenario, { scenarioFile = null, fixturesDir
   const resolved = {};
   for (const ep of passthroughEndpoints) {
     const fixture = loadFixture(dir, ep.passthrough.fixture, ep.path);
+    if (fixture.encoding === 'base64') {
+      if (Object.keys(ep.passthrough.patch ?? {}).length) {
+        throw new AtrezzoError(`endpoint "${ep.path}": passthrough.patch cannot be applied to a binary fixture ("${ep.passthrough.fixture}" uses bodyBase64/bodyFile)`, { exitCode: EXIT.INVALID });
+      }
+      const entry = { status: fixture.status, contentType: fixture.contentType, hasBody: true, body: fixture.body, encoding: 'base64' };
+      if (fixture.headers !== undefined) entry.headers = cloneJson(fixture.headers);
+      resolved[ep.path] = entry;
+      continue;
+    }
     const body = applyPatch(fixture.body, ep.passthrough.patch, {
       endpointPath: ep.path,
       fixtureName: ep.passthrough.fixture,

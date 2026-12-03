@@ -55,12 +55,13 @@ expect:
 |---|---|---|
 | `name` | string | required, `^[a-z0-9][a-z0-9-]*$` |
 | `seed` | integer | required, >= 0 |
-| `now` | ISO date | optional; every date is computed from here |
+| `extends` | string | optional; parent scenario (name in the same folder or relative path) this one inherits from (see [Inheritance](#inheritance-extends)) |
+| `now` | ISO date | optional; every date is computed from here, including [relative dates](#relative-dates-now2d) |
 | `auth` | map | optional; `{ user: { entity, id } }` seeds the current user for `$user.<field>` filters |
 | `world` | map | required, at least one entity |
 | `endpoints` | list | required, at least one |
-| `writes` | map | optional; `<METHOD> /path`: `{ expect, mutate, cases }` for `POST`/`PUT`/`PATCH`/`DELETE` |
-| `streams` | map | optional; `/path`: `{ interval, events, loop }` for SSE (`text/event-stream`) in `serve` |
+| `writes` | map | optional; `<METHOD> /path`: `{ expect, mutate, cases, latency }` for `POST`/`PUT`/`PATCH`/`DELETE` (see [Writes](#writes-writes)) |
+| `streams` | map | optional; `/path`: `{ interval, events, loop, count, retry, delay }` for SSE (`text/event-stream`) in `serve` |
 | `rpc` | map | optional; `<function>`: `{ expect, body, match }` for PostgREST functions (`POST /rpc/<fn>`, `/rest/v1/rpc/<fn>`) |
 | `entry` | string | optional; with `path`, it must be its first element |
 | `path` | list of strings | optional; screens in order |
@@ -220,6 +221,13 @@ world:
 - **One homogeneous type**: every entry must be either a safe positive integer (`>= 1`) or a string of 1–200 ASCII RFC3986 unreserved characters (`[A-Za-z0-9._~-]`), excluding `.` and `..`; types cannot be mixed. Restricting string IDs to unreserved ASCII keeps detail URLs and generated runtimes consistent.
 - **Primary key only**: `ids` replaces only each row's `id` (`ids[i]` for row `i`); all other generated fields, template values, PRNG streams and determinism stay unchanged.
 - **Defaults and foreign keys**: omitting `ids` preserves sequential `1..n` defaults (and scenario hashes). Foreign-key links (`ref:`, `derive:`) and `auth.user.id` use the parent's actual declared IDs.
+- **Deterministic UUIDs (`ids: uuid`)**: instead of a list, `ids: uuid` gives every row a v4-shaped UUID (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`, lowercase hex) drawn from the dedicated stream `ids:<entity>` of the scenario `seed`. Same seed ⇒ same UUIDs on every load, `world`, `serve` start, `POST /__atrezzo/reset` and reload; another seed ⇒ other UUIDs. The other fields and entities keep exactly the values they have without `ids`. They are resolved at load time into an explicit string-id list, so everything above (foreign keys, detail routes, filters, string-id `POST` rules, every runtime) applies unchanged. `auth.user.id` must then be one of the generated UUIDs (`GET /api/<entity>` or the generated `<scenario>.json` show them). Not RFC 4122 random UUIDs: they are pseudo-random from the seed, which is the point.
+
+  ```yaml
+  world:
+    accounts: { total: 3, ids: uuid, fields: { name: string } }
+    invoices: { total: 9, ref: accounts }      # account_id holds the accounts' UUIDs
+  ```
 
 Built-in templates and their fields:
 
@@ -550,6 +558,14 @@ endpoints:
 - **Byte-for-byte preservation**: `serve` (and generated MSW handlers) respond with the recorded `status`, `contentType`, saved `headers`, and `body` with only the declared `patch` paths modified, keeping every other key, order, array element, and value intact.
 - **`entity` and `world` optional**: when `passthrough` is set, `entity` is optional on the endpoint, and `world` is optional at the root if every endpoint uses `passthrough`. `detail` defaults to `false` and cannot be `true`; `passthrough` cannot be combined with `error`.
 - **Validation (exit 3)**: a missing fixture file or any `patch` path whose key, nested segment, or array index does not exist in the fixture body fails loudly in `loadScenario`, `world`, `serve`, and `doctor` (never silently creates missing paths). `POST /__atrezzo/reload` picks up edited fixtures and patches without restarting `serve`.
+- **Binary fixtures (`bodyBase64`, `bodyFile`)**: for protobuf, images or any non-JSON bytes, the fixture JSON carries the body as bytes instead of `body`:
+
+  ```json
+  { "status": 200, "contentType": "application/x-protobuf", "bodyBase64": "CJYBEgJoaQ==" }
+  { "status": 200, "contentType": "image/png", "bodyFile": "logo.png" }
+  ```
+
+  `bodyBase64` must be canonical base64 (standard alphabet, `=` padding, no whitespace, no URL-safe `-_`). `bodyFile` is a file inside the fixtures directory (relative; `..` or absolute paths that leave it are rejected), read as raw bytes at load time (and again on `POST /__atrezzo/reload`). Exactly one of `body`, `bodyBase64` and `bodyFile`; `contentType` defaults to `application/octet-stream`; `hasBody` can only be `true`; fixture `headers` work as for JSON fixtures. `serve` answers the exact bytes with `Content-Length` (also on `HEAD`, without a body), never through `JSON.stringify`; the generated MSW handlers answer the same bytes (`Uint8Array`), WireMock gets `base64Body`; Prism only has the base64 text as its example (`binary-body` is reported degraded there). `patch` cannot be combined with a binary fixture (scenario error). There is no codec: atrezzo does not encode protobuf from YAML; produce the bytes with your own tooling. `atrezzo record` still captures JSON/text bodies only.
 - **Fixture path resolution (`serve` and `doctor`)**: without CLI overrides, `serve` and `doctor` resolve fixtures from `fixturesDir` in `atrezzo.config.json` (default `atrezzo/fixtures`), even if a sibling `fixtures/` folder exists. `--fixtures <dir>` is an explicit override relative to the current working directory and takes precedence over project config, bundle config, and sibling folders. Passing `--scenarios <dir>` to an external bundle without `--fixtures` auto-discovers bundle-local fixtures without walking arbitrary ancestors outside the bundle: a bundle-local `atrezzo.config.json` `fixturesDir` wins first; otherwise an existing `atrezzo/fixtures/` is preferred over `fixtures/`, defaulting to `atrezzo/fixtures/` if neither exists. `serve` keeps using the same resolved fixtures directory across `POST /__atrezzo/reload` and `POST /__atrezzo/reset`, and `doctor` accepts matching `--scenarios`/`--fixtures` flags to validate effective scenario and fixture paths.
 
 #### Singletons (`shape: object`)
@@ -617,7 +633,7 @@ endpoints:
 
 - Integer milliseconds, `0`–`60000`. Applies to answers of contract endpoints (including their 400/404s); static files (`--static`), `/__atrezzo/*` control routes and gaps for undeclared routes answer immediately, so a slow mock does not make the harness crawl.
 - The serve banner prints the effective latency and each override; `GET /__atrezzo/state` returns it as `latency: { default, endpoints: { path: ms } }`.
-- Only `serve` waits: the MSW handlers ignore `latency` (wrap them with MSW's own `delay()` if you need it there). The data never changes with the latency.
+- The generated MSW handlers honour an endpoint's declared `latency:` too (MSW's `delay()`, the same wait `serve` does); `serve --latency` is a `serve` flag only, so endpoints without `latency:` answer immediately under MSW. The data never changes with the latency.
 
 #### Response headers (`headers`)
 
@@ -728,6 +744,24 @@ writes:
   - **Runtimes**: full parity between `atrezzo serve` (`builtin`) and generated `msw` handlers (both run `runtime.mjs`). `supabase`, `prism`, and `wiremock` do not execute declarative `cases` predicates (`write-cases` is reported as degraded in `world`, `doctor`, and `references/capabilities.md`).
 - **Response body**: `expect.body` when declared, else the resulting row(s) with `echo: true`, else `{}` (no body for `204`/`205`/`304`). In `serve`, an undeclared method on a contract route answers `405` with `Allow` and an unknown route answers `404`. Both are recorded as gaps, and their `atrezzo` payload lists `endpoints` and the declared `writes`.
 - **Determinism**: no `Math.random()` or wall clock is used. Numeric and default entities assign sequential integer `id`s independently (`maxId + 1`), while entities with explicit string `ids` use the caller-supplied `id` verbatim; mutated rows keep only declared entity schema fields in canonical schema order (formatted like reads when a GET endpoint exists, ignoring unknown request fields), stateless `echo: true` sorts payload keys deterministically, and `GET` projections preserve deterministic sort order across mutations.
+- **Failures and latency on one write (`latency`)**: a write rule, and each `cases` branch, may declare `latency: <ms>` (integer `0..60000`, as on endpoints). It applies to every answer of that `<METHOD> /path` (including its `400`/`404`/`409`/`422`); a matched case's `latency` wins over the rule's; a write's `latency` (even `0`) wins over `serve --latency` and over the GET endpoint's `latency` on the same path. Failures need nothing new: `expect: { status: 500, body: {…} }` (or `401`, `503`…) with `mutate: false` answers that error without touching the world, scoped to that method and path, optionally only for some bodies through `cases`:
+
+  ```yaml
+  writes:
+    "POST /api/orders":
+      latency: 8000                       # longer than the client's timeout ⇒ the client times out
+      expect: { status: 504, body: { error: "upstream timeout" } }
+      mutate: false
+    "PATCH /api/profile":
+      cases:
+        - when: { email: "expired@example.com" }
+          latency: 300
+          expect: { status: 401, body: { error: "session expired" } }
+          mutate: false
+      expect: { status: 200, echo: true }
+  ```
+
+  Semantics: the world is mutated (when the branch mutates) **before** the wait, like a server that commits and answers late; a client that times out has still changed the state. Use `mutate: false` for a timeout that leaves the world untouched. There is no "drop the connection" mode: the answer always arrives after `latency`. `serve` and the generated MSW handlers (`delay()`) wait; Prism/WireMock/Supabase do not emit writes. `GET /__atrezzo/state` lists rule-level values under `latency.writes`.
 - **Session & reset**: `serve` and MSW handlers keep mutations in memory across subsequent reads in the same session (`embed` and `counts` indexes are invalidated automatically). `POST /__atrezzo/reset` (in both `serve` and MSW handlers, plus `reset()` exported from `<scenario>.handlers.mjs`) restores the world and ID counters to their initial seeded state.
 - **Validation (scenario error, exit 3)**: rejects empty `writes`, route keys without an explicit `POST`/`PUT`/`PATCH`/`DELETE` method, duplicate write routes, unknown `mutate.entity`, unknown fields in `set`/`where`, `id` in `set`, unbound `:param` segments (per mutating branch), `set` on `delete`, `where` on `create`, `echo: true`/`body` with `204`, and invalid/duplicate/unreachable `cases`. Scenarios without `writes` (or without `cases`) keep their exact behaviour and hash.
 
@@ -775,7 +809,22 @@ streams:
 - **`events`** (required): non-empty list of JSON values. Each event is serialized as `data: <json>\n\n`.
 - **`loop`** (optional, default `false`): when `true`, cycles back to the first event after the last; when `false`, closes the HTTP stream cleanly after emitting all declared events once.
 - **Runtime & lifecycle**: `atrezzo serve` answers `200` with `Content-Type: text/event-stream`, flushes headers immediately, emits each event in order at `interval`, and closes active streams cleanly (clearing timers and ending the response) on client disconnect, `POST /__atrezzo/reset`, `POST /__atrezzo/reload`, or server shutdown. `GET /__atrezzo/state` lists declared streams under `streams`.
-- **Validation (scenario error, exit 3)**: rejects empty `streams`, invalid or duplicate paths, paths colliding with `endpoints` (list, parameterized, or `/:id` detail routes), `interval <= 0`, `interval > 2147483647`, non-integer `interval`, empty or missing `events`, non-boolean `loop`, and unknown fields. Scenarios without `streams` keep their exact behaviour and hash.
+- **Finite streams and timing (`count`, `retry`, `delay`)**:
+
+  ```yaml
+  streams:
+    "/api/progress":
+      interval: 500          # ms between events
+      delay: 0               # ms before the first event (default: one interval)
+      retry: 3000            # sent first as "retry: 3000" (EventSource reconnection delay)
+      count: 5               # emit 5 events (cycling through events), then close
+      events: [{ pct: 20 }, { pct: 60 }, { pct: 100 }]   # → 20, 60, 100, 20, 60, then end of response
+  ```
+
+  - Timeline: headers are flushed on connect; `retry: <ms>\n\n` (when declared) is written immediately; the first `data:` frame is written after `delay` ms (default `interval`, the previous behaviour); each next frame `interval` ms after the previous one. Every frame is written as its own chunk on an open `text/event-stream` response (no `Content-Length`): the client sees a real stream, not a buffered body.
+  - End: without `loop`, the response ends right after the last frame (no trailing wait): after `count` frames when declared, else after each event once. With `loop: true` it never ends on its own (`count` with `loop: true` is an error). A client disconnect, `reset`, `reload` or shutdown closes it as before.
+  - No `id:`/`event:` fields are emitted; `Last-Event-ID` is not read (a reconnect starts the stream again). Only `serve` emits SSE: MSW answers an explicit `501`, Prism/WireMock/Supabase do not emit the route.
+- **Validation (scenario error, exit 3)**: rejects empty `streams`, invalid or duplicate paths, paths colliding with `endpoints` (list, parameterized, or `/:id` detail routes), `interval <= 0`, `interval > 2147483647`, non-integer `interval`, empty or missing `events`, non-boolean `loop`, `count` < 1, `retry`/`delay` < 0, non-integer `count`/`retry`/`delay` or above `2147483647`, `count` with `loop: true`, and unknown fields. Scenarios without `streams` (or without the new keys) keep their exact behaviour and hash.
 
 ### Counted relations (PostgREST `select` and `head=true`)
 
@@ -785,6 +834,23 @@ A relation is declared once, with `ref:` on the child (`items: { total: 6, ref: 
 - **Count only**: `?head=true` (with or without `Prefer: count=exact`), or a `HEAD` request with `Prefer: count=exact`, answers `200` with an empty body and `Content-Range: 0-<n-1>/<n>`, where `n` counts the rows that pass the endpoint's filters (pagination does not apply). No rows ⇒ `Content-Range: 0-0/0`.
 
 Not supported: only the exact `child(count)` item is a count; any other embed (`items(id,name)`, `items(*)`, `customer:customers(*)`) and column lists (`select=id,name`) are ignored, rows keep their shape and `select` shows up in `X-Atrezzo-Ignored`. A name that is no entity, or an entity that does not `ref:` this endpoint's entity, adds nothing. Filters keep the engine's equality syntax (`?cabinet_id=2`); PostgREST operators such as `eq.2` are not parsed. The MSW handlers register `GET` routes only, so there a count goes through `head=true`, not a `HEAD` request.
+
+### Several worlds on one server (`X-Atrezzo-Scenario`, `/__world/<name>/…`)
+
+One `serve` can answer several scenarios of its `--scenarios` folder at once, so two devices, two test workers or a native app's flavours each get their own world without restarting:
+
+| request | world |
+|---|---|
+| `GET /api/orders` | the default world (`--scenario`, or the one `POST /__atrezzo/reset` switched to), exactly as before |
+| `GET /api/orders` with `X-Atrezzo-Scenario: empty` | scenario `empty` |
+| `GET /__world/empty/api/orders` | scenario `empty`; the prefix is stripped before matching (`/__world/empty` alone is `/`) |
+| prefix and header naming the same scenario | that scenario |
+| prefix and header naming different scenarios | `400` "ambiguous world" (never a silent pick) |
+| a name no scenario has (file name or `name:`) | `404 { error: "unknown world …", atrezzo: { worlds: [...] } }`, not recorded as a gap |
+
+- Each world is built on its first request and keeps its own in-memory state (writes, ids) and SSE streams; naming the default world shares the default world's state. Gaps from every world go to the same `atrezzo misses` log, with the stripped path.
+- Control routes follow the same selection: `POST /__world/<name>/__atrezzo/reset` (or with the header) resets only that world, and cannot switch it to another scenario (`400`); `GET …/__atrezzo/state` describes it. Without a selection they act on the default world as before; `GET /__atrezzo/state` lists the worlds in use under `worlds`, and an unscoped `POST /__atrezzo/reload` drops them so they are rebuilt from disk on their next request.
+- The answer carries `X-Atrezzo-Scenario: <name>` as always. The CORS preflight allows the `x-atrezzo-scenario` request header. Only `serve` routes worlds: MSW handlers are generated per scenario.
 
 ### Static files and the SPA fallback (`serve --static <dir>`)
 
@@ -931,6 +997,29 @@ Headers do not put anything in `localStorage`. An app that keeps its session the
 - Values are literal: atrezzo reads no environment variable, and a key or value containing `${…}` makes the flow invalid (exit 3) before anything is requested. Against the mock any well-formed session is enough: the mock does not check tokens, so the flow can hold a fake one.
 - The report lists the seeded keys (`Storage (keys): local: sb-127-auth-token`), never the values.
 
+### Screens without a DOM (`--no-dom`, `dom: false`)
+
+A native app (iOS, Android, desktop) has no DOM for `selector` to count, and the `playwright` driver cannot open it. For those flows:
+
+```yaml
+dom: false                      # or: atrezzo verify flow.yaml --driver http --no-dom
+scenario: scenarios/orders.yaml
+steps:
+  - screen: order-list
+    requests: { orders: "GET /api/orders?limit=12" }
+    expect:
+      - selector: "order-list"  # a label here: nothing counts it
+        count: 12
+        data: { request: orders }        # checked: 12 rows in the mock's JSON
+      - selector: "#badge"               # no data: SKIP, never OK
+        min: 1
+```
+
+- Requires `--driver http` (with `playwright`, `--no-dom`/`dom: false` is rejected, exit 3).
+- Assertions with `data` are checked against the mock's JSON exactly as with `--driver http`. Assertions without `data` are reported `SKIP` with the note "DOM assertion skipped (--no-dom): the UI was not verified" instead of `N/V`.
+- `SKIP` never counts as `OK`: the summary reads `2 OK · 0 KO · 0 not verified · 1 skipped (DOM) → GREEN (HTTP/data only; UI not verified)` plus a `WARNING:` line; a run in which every assertion was skipped exits `2` (NOT VERIFIED); any `KO` exits `1`. `--json` adds `dom: "skipped"` and `skipped: <n>`.
+- **Not supported**: accessibility-tree or screenshot assertions for native apps. atrezzo's only UI driver is Playwright/Chromium; reading a native accessibility tree needs platform automation (XCUITest, UIAutomator/Espresso, AT-SPI, WinAppDriver/Appium) and a device or simulator, which this architecture does not drive. Use atrezzo as the native app's API mock (several worlds help: one per simulator) and assert the UI with the platform's own test runner.
+
 ### Real app (no `scenario`)
 
 If the flow declares no `scenario`, `verify` does not `reset` or compare hashes: it verifies the app as it is at `base_url` (useful to validate selectors against the real app, with its session passed as `--header "Cookie: …"`). `data` assertions still work if the app exposes the JSON.
@@ -977,6 +1066,51 @@ When content lives inside a collapsed accordion, tab, or disclosure that must be
 - **Multiple clicks in order**: `click: [sel1, sel2]` clicks each target sequentially before `expect` runs. Clicks do not create extra steps: the step remains the same (one entry in `steps`) and all `expect` assertions are measured afterwards.
 - **Timeout (`click_timeout`)**: configurable in milliseconds on the step (`click_timeout: 2000`), at the flow root, or via `verify --click-timeout <ms>` (default `5000` ms / `5 s`; step overrides CLI, which overrides flow root). If any target does not appear or cannot be clicked within the timeout, every assertion of the step is marked `KO` and `--diagnose` emits `click-target-missing` (`certainty: confirmed`).
 - **`http` driver**: `click:` is ignored with a `WARNING:` line (there is no browser to click in).
+
+## Inheritance (`extends`)
+
+A scenario can start from another one and change only what differs:
+
+```yaml
+# scenarios/orders-issues.yaml
+name: orders-issues            # required: the name is never inherited
+extends: orders                # scenario "orders" of the same folder (file name, then name:), or ./base/orders.yaml
+world:
+  orders:
+    distribution: { paid: 30, issue: 10 }   # merged into the parent's orders map; total, fields… inherited
+  users: null                               # null deletes an inherited key
+endpoints:
+  - path: /api/orders
+    pagination: { default_limit: 5 }        # merged into the inherited endpoint with that path
+  - { path: /api/users, remove: true }      # drops the inherited endpoint
+```
+
+- **Merge**: on the raw documents, parent first. Maps (`world`, an entity, `fields`, `writes`, a write rule, `streams`, `rpc`, `auth`, nested maps) merge key by key, recursively; a child `null` deletes the key; scalars and lists (`expect`, `path`, `filters`, `events`, `ids`…) replace the parent's value as a whole; new keys are appended after the parent's. The root `endpoints` list merges by `path`: a child entry deep-merges into the inherited entry with the same `path`, `{ path, remove: true }` (nothing else) removes it, other entries are appended.
+- **What is inherited**: everything but `name` (and `extends` itself). Chains of any depth resolve parent-first (`leaf → mid → base`). The child's own `now` applies to everything, inherited [relative dates](#relative-dates-now2d) included. The merged document is validated as one scenario, so an inherited endpoint whose entity you deleted is a normal scenario error.
+- **Hash**: computed on the effective, merged scenario: changing a parent changes its children's hash (`doctor` marks their generated files stale).
+- **Errors** (exit 3, `field "extends"`): a parent that does not exist (the message lists the paths it looked for), an inheritance cycle (`a.yaml → b.yaml → a.yaml`), and a non-string `extends`. A bad `remove` is reported on `field "endpoints[i].remove"` instead (also exit 3): `remove` on a path the parent lacks, or a `remove` entry with any value but `true` or keys besides `path`. `extends` is resolved when a file is loaded (`world`, `serve`, `doctor`, `verify`); passthrough fixtures resolve from the child file's location.
+
+## Relative dates (`now+2d`)
+
+A fixed date in a fixture ages: `expires_at: 2025-02-01` is "expired" a few weeks later. Any scenario **value** can be written relative to the scenario clock instead:
+
+```yaml
+now: 2025-03-01T09:00:00Z
+world:
+  tokens:
+    total: 2
+    values: { expires_at: [now+2d, now-3h] }    # 2025-03-03T09:00:00.000Z, 2025-03-01T06:00:00.000Z
+writes:
+  "POST /api/refresh":
+    expect: { status: 200, body: { expires_at: now+15m } }
+    mutate: false
+```
+
+- **Grammar**: exactly `now` followed by one or more `+N<unit>` / `-N<unit>` terms, no spaces: `now+2d`, `now-3h`, `now+1w-12h`, `now+0s`. Units: `s` seconds, `m` minutes, `h` hours, `d` days (always 24 h), `w` weeks (7 d). No months or years (variable length). Bare `now`, `NOW+2d`, `now + 2d`, `now+2y` and any other text stay literal strings.
+- **Clock**: the scenario `now` (default `2025-01-15T09:00:00Z`), never the machine clock: the same scenario gives the same values and the same hash every day, in every runtime. **Timezone/serialization**: UTC, written as `toISOString()` (`2025-03-03T09:00:00.000Z`); no DST adjustment.
+- **Where**: every string value of the scenario (after `extends`), at any depth: `values:`, `fields` enums, conditional `value`s, `set`, `where`, write `expect.body` and `cases`, `error.body`, passthrough `patch` values, stream `events`, `rpc` bodies. Map keys, `name`, `description`, `extends` and `now` itself are never rewritten (`now: now+1d` is an error). Fixture files are not rewritten (byte-for-byte preservation): patch the date field instead.
+- **Limit — the consumer's clock**: the dates are relative to the scenario clock, so they stay fresh only for a consumer whose clock agrees with it. A browser flow pins it with `clock: { time: scenario }`; set `now:` near the date you run on when the app reads the device clock. There is no `now: system` mode: anchoring on the wall clock would make the world and its hash change from run to run, breaking `atrezzo world` staleness checks and reproducible failures. That trade-off is deliberately not taken in this version.
+- **Validation**: an offset beyond the JavaScript date range is a scenario error naming the field.
 
 ## Supported YAML subset
 

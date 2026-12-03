@@ -10,7 +10,7 @@ import { generateWorld, checkIntegrity } from './lib/world.mjs';
 import { writeGenerated } from './lib/codegen.mjs';
 import { createMockServer } from './lib/serve.mjs';
 import { runVerify, formatReport } from './lib/verify.mjs';
-import { doctor } from './lib/doctor.mjs';
+import { checkPort, doctor } from './lib/doctor.mjs';
 import { runInit } from './lib/init.mjs';
 import { emitRuntimes, parseRuntimeList, rankRuntimes, SERVABLE, getAdapter } from './lib/runtimes/index.mjs';
 import { detectWorkspace, projectContext } from './lib/project.mjs';
@@ -80,10 +80,13 @@ Commands:
       Infers a scenario from an OpenAPI spec (no argument: uses workspace.contract) and writes
       <scenariosDir>/<name>.yaml with a report: endpoints, envelopes, TODOs and ignored routes.
   verify <flow.yaml> [--url http://127.0.0.1:4010] [--driver http|playwright] [--header "Name: value"]… [--click-timeout <ms>] [--diagnose]
-         [--strict-console] [--no-reset] [--json]
+         [--strict-console] [--no-reset] [--no-dom] [--json]
       Runs the flow against the mock (or against the real app if the flow has no scenario) and compares.
       --strict-console fails a step on browser console.error (requires --driver playwright; without it, console.error is shown as WARNING).
       Uncaught page errors (pageerror) always fail the step with hypothesis page-error.
+      --no-dom (or flow \`dom: false\`, http driver only) is for screens without a DOM (native apps):
+      selector-only assertions are reported SKIP, never OK; \`data\` (HTTP/mock JSON) assertions still run.
+      The summary says "UI not verified"; a run where every assertion was skipped exits 2.
       --header adds a header to every request (repeatable; it wins over the flow's headers). Use it for a
       session: the flow keeps only values safe to commit, and atrezzo reads no environment variable.
         --header "Cookie: $SESSION"   your shell fills in the value (visible in ps while verify runs)
@@ -93,14 +96,17 @@ Commands:
       A flow's storage: block (local/session) seeds localStorage/sessionStorage before each step's visit
       (playwright driver; ignored with a warning under http). Only the keys are printed.
       Playwright driver: playwright or playwright-core; system Chromium or ATREZZO_CHROME=/path.
-  doctor [--dir .] [--scenarios <dir>] [--fixtures <dir>]
+  doctor [--dir .] [--scenarios <dir>] [--fixtures <dir>] [--port <n>] [--host 127.0.0.1]
       What is installed, what is missing, and whether the config, scenarios and passthrough fixtures
-      are valid. --scenarios and --fixtures resolve relative to the current working directory using
+      are valid. Reports the Node version against the supported range (>= 22; CI tests 22 and 24) and
+      whether serve's port is free; a taken port names its holder (an atrezzo serve and its scenario,
+      or another process with the lsof command to find it). --port makes a taken port an error
+      (exit 3); the configured mock.port only warns. --scenarios and --fixtures resolve relative to the current working directory using
       the same precedence and bounded bundle discovery as serve, and report effective or missing paths.
 
 Exit codes: 0 OK · 1 assertion failed · 2 not verifiable (missing tool or mock) · 3 invalid input`;
 
-const BOOLEAN = new Set(['install', 'force', 'diagnose', 'strict-console', 'no-reset', 'json', 'help', 'clear', 'write', 'strict', 'check']);
+const BOOLEAN = new Set(['install', 'force', 'diagnose', 'strict-console', 'no-reset', 'no-dom', 'json', 'help', 'clear', 'write', 'strict', 'check']);
 const REPEATABLE = new Set(['header']);
 
 export function parseArgs(argv) {
@@ -171,6 +177,13 @@ function writeEmitted(root, files) {
     if (f.mode) chmodSync(abs, f.mode);
   }
 }
+
+/** ` · count 5 · retry 3000 ms · delay 0 ms`: the optional finite-stream keys, only when declared. */
+const streamNotes = (s) => [
+  s.count !== undefined ? ` · count ${s.count} then close` : '',
+  s.retry !== undefined ? ` · retry ${s.retry} ms` : '',
+  s.delay !== undefined ? ` · first event after ${s.delay} ms` : '',
+].join('');
 
 function cmdWorld({ pos, flags }) {
   if (!pos[0]) throw new AtrezzoError('Usage: atrezzo world <scenario.yaml>');
@@ -255,7 +268,7 @@ function cmdWorld({ pos, flags }) {
     out(`  RPC ${r.fn}  → ${r.expect.status}${r.match ? ` · match: ${Object.keys(r.match).join(',')}` : ''}  (POST /rpc/${r.fn} · /rest/v1/rpc/${r.fn})`);
   }
   for (const s of scenario.streams ?? []) {
-    out(`  SSE ${s.path}  (interval: ${s.interval} ms · ${s.events.length} ${s.events.length === 1 ? 'event' : 'events'}${s.loop ? ' · loop' : ''})`);
+    out(`  SSE ${s.path}  (interval: ${s.interval} ms · ${s.events.length} ${s.events.length === 1 ? 'event' : 'events'}${s.loop ? ' · loop' : ''}${streamNotes(s)})`);
   }
   out('Written:');
   for (const f of Object.values(files)) out(`  ${relative(process.cwd(), f) || f}`);
@@ -307,8 +320,11 @@ async function cmdServe({ flags }) {
     log: (s) => out(`  ${s}`), missesFile: missesFile(cfg), onMiss: flags['on-miss'] ?? 'log', latency,
   });
   let addr;
-  try { addr = await mock.listen(port, flags.host ?? '127.0.0.1'); } catch (e) {
-    throw new AtrezzoError(`Cannot listen on port ${port}: ${e.code ?? e.message}`, { exitCode: EXIT.UNVERIFIABLE });
+  const host = flags.host ?? '127.0.0.1';
+  try { addr = await mock.listen(port, host); } catch (e) {
+    // Same diagnosis as doctor: who holds the port (an atrezzo serve? which scenario?) and what to do.
+    const why = ['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'].includes(e.code) ? await checkPort(port, host) : null;
+    throw new AtrezzoError(why && why.level !== 'ok' ? `Cannot listen on ${host}:${port}: ${why.label}\n  ${why.detail}` : `Cannot listen on port ${port}: ${e.code ?? e.message}`, { exitCode: EXIT.UNVERIFIABLE });
   }
   const d = mock.state.dataset;
   out(`atrezzo serve · scenario "${d.scenario}" (seed ${d.seed}) · http://${addr.address}:${addr.port}`);
@@ -329,13 +345,14 @@ async function cmdServe({ flags }) {
       notes.push(`→ ${w.expect.status}`);
     }
     if (w.mutate) notes.push(`${w.mutate.action} ${w.mutate.entity}${w.inferred ? `, inferred from GET ${w.inferred}` : ''}`);
+    if (w.latency !== undefined) notes.push(`latency ${w.latency} ms`);
     out(`  ${w.method} ${w.path}  (${notes.join(' · ')})`);
   }
   for (const r of d.rpc ?? []) {
     out(`  RPC ${r.fn}  (→ ${r.expect.status}${r.match ? ` · match: ${Object.keys(r.match).join(', ')}` : ''} · POST /rpc/${r.fn} and /rest/v1/rpc/${r.fn})`);
   }
   for (const s of d.streams ?? []) {
-    out(`  SSE ${s.path}  (interval ${s.interval} ms · ${s.events.length} ${s.events.length === 1 ? 'event' : 'events'}${s.loop ? ' · loop' : ''})`);
+    out(`  SSE ${s.path}  (interval ${s.interval} ms · ${s.events.length} ${s.events.length === 1 ? 'event' : 'events'}${s.loop ? ' · loop' : ''}${streamNotes(s)})`);
   }
   const errors = d.endpoints.filter((e) => e.error);
   if (errors.length) out(`  errors: ${errors.length} ${errors.length === 1 ? 'endpoint answers' : 'endpoints answer'} the error the scenario declares, whatever the world holds (${errors.map((e) => `${e.path} → ${e.error.status}`).join(', ')})`);
@@ -372,7 +389,8 @@ async function cmdVerify({ pos, flags }) {
     if (!Number.isInteger(n) || n <= 0) throw new AtrezzoError('--click-timeout must be a positive integer (milliseconds)');
     clickTimeout = n;
   }
-  const result = await runVerify(flow, { url, driver, headers, clickTimeout, diagnose: !!flags.diagnose, strictConsole: !!flags['strict-console'], reset: !flags['no-reset'], cwd: cfg._dir });
+  if ((flags['no-dom'] || flow.dom === false) && driver !== 'http') throw new AtrezzoError('--no-dom (or flow dom: false) requires --driver http: a browser run must check the DOM');
+  const result = await runVerify(flow, { url, driver, headers, clickTimeout, diagnose: !!flags.diagnose, strictConsole: !!flags['strict-console'], reset: !flags['no-reset'], skipDom: !!flags['no-dom'], cwd: cfg._dir });
   out(flags.json ? JSON.stringify(result, null, 2) : formatReport(result));
   return result.exitCode;
 }
@@ -471,7 +489,7 @@ function cmdMisses({ flags }) {
   return EXIT.OK;
 }
 
-function cmdDoctor({ flags }) {
+async function cmdDoctor({ flags }) {
   if (flags.scenarios !== undefined && !String(flags.scenarios).trim()) throw new AtrezzoError('Option --scenarios needs a value');
   if (flags.fixtures !== undefined && !String(flags.fixtures).trim()) throw new AtrezzoError('Option --fixtures needs a value');
   const dir = resolve(flags.dir ?? '.');
@@ -479,6 +497,14 @@ function cmdDoctor({ flags }) {
     scenariosDir: flags.scenarios ?? null,
     fixturesDir: flags.fixtures ?? null,
   });
+  // The port serve would use: --port is a request (blocking when taken), the config's port a warning.
+  let cfg = null;
+  try { cfg = loadConfig(dir); } catch { /* doctor already reported the invalid config */ }
+  const port = flags.port !== undefined ? Number(flags.port) : Number(cfg?.mock?.port ?? 4010);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new AtrezzoError(`invalid --port: ${flags.port}`);
+  const pc = await checkPort(port, flags.host ?? '127.0.0.1');
+  r.checks.push({ level: pc.level === 'error' && flags.port === undefined ? 'warn' : pc.level, label: pc.label, detail: pc.detail });
+  r.ok = !r.checks.some((c) => c.level === 'error');
   const icon = { ok: 'OK   ', warn: 'WARN ', error: 'ERROR', info: '·    ' };
   out(`atrezzo doctor · ${dir}`);
   for (const c of r.checks) out(`  ${icon[c.level]} ${c.label}${c.detail ? ` — ${c.detail}` : ''}`);

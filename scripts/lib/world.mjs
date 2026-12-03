@@ -155,6 +155,8 @@ export function valueListFields(spec) {
 const DAY_MS = 86_400_000;
 
 const hex = (rng, n) => Array.from({ length: n }, () => rng.int(0, 15).toString(16)).join('');
+/** A v4-shaped UUID drawn from `rng` (deterministic: same stream, same UUID). */
+export const drawUuid = (rng) => `${hex(rng, 8)}-${hex(rng, 4)}-4${hex(rng, 3)}-${'89ab'[rng.int(0, 3)]}${hex(rng, 3)}-${hex(rng, 12)}`;
 
 /** Value for a typed `fields` entry. Uses its own PRNG stream (fields:<entity>). */
 function typedValue(type, field, rng, id, entity, nowMs, days) {
@@ -166,7 +168,7 @@ function typedValue(type, field, rng, id, entity, nowMs, days) {
     case 'boolean': return rng.next() < 0.5;
     case 'date': return new Date(nowMs - rng.int(0, days * 1440) * 60_000).toISOString();
     case 'email': return `${slug(person(rng))}.${id}@example.com`;
-    case 'uuid': return `${hex(rng, 8)}-${hex(rng, 4)}-4${hex(rng, 3)}-${'89ab'[rng.int(0, 3)]}${hex(rng, 3)}-${hex(rng, 12)}`;
+    case 'uuid': return drawUuid(rng);
     case 'url': return `https://example.com/${entity}/${id}`;
     default: // string
       if (/(^|_)(first|last)?_?name$|^name$|fullname|username/i.test(field)) return /user/i.test(field) ? `${slug(person(rng))}${id}` : person(rng);

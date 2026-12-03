@@ -2,7 +2,7 @@
 // Uses the same projection engine (contract.mjs) as the generated MSW handlers.
 import { createServer } from 'node:http';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, posix, resolve, sep } from 'node:path';
+import { basename, extname, join, posix, resolve, sep } from 'node:path';
 import { AtrezzoError } from './errors.mjs';
 import { loadScenario, scenarioNameFromFile, MAX_LATENCY } from './scenario.mjs';
 import { generateWorld } from './world.mjs';
@@ -65,6 +65,11 @@ export function listScenarios(dir) {
   return out;
 }
 
+/** Every name that picks a scenario (file name and `name:`), sorted: what reset, the prefix and the header accept. */
+export function scenarioAliases(available) {
+  return Object.keys(available).sort();
+}
+
 export function buildState(scenarioFile, fixturesDir = null) {
   const scenario = loadScenario(scenarioFile, { fixturesDir });
   const dataset = generateWorld(scenario);
@@ -72,9 +77,13 @@ export function buildState(scenarioFile, fixturesDir = null) {
 }
 
 /** Effective wait per contract endpoint: { default, endpoints: { path: ms } } (only the overrides). */
-export function latencySummary(endpoints, latency) {
+export function latencySummary(endpoints, latency, writes = []) {
   const overrides = Object.fromEntries(endpoints.filter((e) => e.latency !== undefined).map((e) => [e.path, e.latency]));
-  return { default: latency, endpoints: overrides };
+  const out = { default: latency, endpoints: overrides };
+  // `writes: { "<METHOD> /path": ms }`, only when a write rule declares its own latency.
+  const w = Object.fromEntries((writes ?? []).filter((x) => x.latency !== undefined).map((x) => [`${x.method} ${x.path}`, x.latency]));
+  if (Object.keys(w).length) out.writes = w;
+  return out;
 }
 
 /** Endpoints that answer a declared `error:`: { path: status }. */
@@ -108,8 +117,8 @@ function summary(state, available, generatedDir, misses, latency = 0) {
     scenario: d.scenario, seed: d.seed, now: d.now, hash: d.hash,
     counts: Object.fromEntries(Object.entries(d.entities).map(([k, v]) => [k, v.length])),
     endpoints: d.endpoints.map((e) => e.path),
-    available: [...new Set(Object.values(available).map((f) => scenarioNameFromFile(f)))],
-    latency: latencySummary(d.endpoints, latency),
+    available: scenarioAliases(available),
+    latency: latencySummary(d.endpoints, latency, d.writes),
   };
   const errors = errorSummary(d.endpoints);
   if (Object.keys(errors).length) out.errors = errors; // only when declared
@@ -162,10 +171,14 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       if (!names.length) throw new AtrezzoError(`No scenarios in ${scenariosDir}`);
       return available[names[0]];
     }
-    if (!available[name]) throw new AtrezzoError(`Scenario "${name}" not found in ${scenariosDir} (available: ${[...new Set(Object.values(available).map(scenarioNameFromFile))].join(', ') || 'none'})`);
+    if (!available[name]) throw new AtrezzoError(`Scenario "${name}" not found in ${scenariosDir} (available: ${scenarioAliases(available).join(', ') || 'none'})`);
     return available[name];
   };
-  let state = buildState(pick(scenario), resolvedFixturesDir);
+  // The default world (`--scenario`, switched by POST /__atrezzo/reset) and the worlds a request picks
+  // with `X-Atrezzo-Scenario: <name>` or the `/__world/<name>/…` prefix. Each holder keeps its own
+  // state (writes included) and its own open SSE streams; the gap store is shared.
+  const main = { state: buildState(pick(scenario), resolvedFixturesDir), streams: new Set() };
+  const worlds = new Map(); // scenario file → holder (never the default world's file)
 
   const send = (res, status, body, headers = {}, hasBody = body !== null) => {
     const outHeaders = {
@@ -200,22 +213,25 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
         : typeof body === 'string' && !isJsonCt
           ? body
           : JSON.stringify(body);
+    // Exact bytes: the length is known, so say it (HEAD included) instead of chunking.
+    if (hasBody && Buffer.isBuffer(payload)) outHeaders['content-length'] = String(payload.length);
     res.writeHead(status, outHeaders);
     res.end(!hasBody || res.req.method === 'HEAD' ? undefined : payload);
   };
 
   const JSON_CT = { 'content-type': 'application/json; charset=utf-8' };
-  const activeStreams = new Set();
-  const closeAllStreams = () => {
-    for (const close of [...activeStreams]) close();
+  const closeAllStreams = (h) => {
+    for (const close of [...h.streams]) close();
   };
-  const matchStream = (pathname) => {
+  const closeEveryStream = () => { for (const h of [main, ...worlds.values()]) closeAllStreams(h); };
+  const matchStream = (h, pathname) => {
     const clean = pathname.replace(/\/+$/, '') || '/';
-    return (state.dataset.streams ?? []).find((s) => s.path === clean) ?? null;
+    return (h.state.dataset.streams ?? []).find((s) => s.path === clean) ?? null;
   };
-  const serveStream = (req, res, stream) => {
+  const serveStream = (h, req, res, stream) => {
+    const { state } = h;
     if (misses.resolve('GET', stream.path)) log(`gap ${missKey('GET', stream.path)} resolved`);
-    log(`${req.method} ${stream.path} → 200 text/event-stream (${stream.events.length} events, ${stream.interval} ms${stream.loop ? ', loop' : ''})`);
+    log(`${req.method} ${stream.path} → 200 text/event-stream (${stream.count ?? stream.events.length} events, ${stream.interval} ms${stream.loop ? ', loop' : ''})`);
     if (req.method === 'HEAD') {
       return send(res, 200, null, { 'content-type': 'text/event-stream', 'x-atrezzo-scenario': state.dataset.scenario });
     }
@@ -228,7 +244,12 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       'x-atrezzo-scenario': state.dataset.scenario,
     });
     res.flushHeaders?.();
+    // The reconnection hint goes first, before any event (and before `delay`).
+    if (stream.retry !== undefined) res.write(`retry: ${stream.retry}\n\n`);
 
+    // Finite unless `loop`: `count` events (cycling through `events`), else each event once.
+    const total = stream.loop ? Infinity : (stream.count ?? stream.events.length);
+    let sent = 0;
     let idx = 0;
     let timer = null;
     let closed = false;
@@ -240,7 +261,7 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
         clearTimeout(timer);
         timer = null;
       }
-      activeStreams.delete(closeStream);
+      h.streams.delete(closeStream);
       req.off('close', cleanup);
       res.off('close', cleanup);
       res.off('error', cleanup);
@@ -252,38 +273,38 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       if (!res.writableEnded && !res.destroyed) res.end();
     };
 
-    activeStreams.add(closeStream);
+    h.streams.add(closeStream);
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
 
-    const scheduleNext = () => {
+    const scheduleNext = (wait) => {
       if (closed) return;
       timer = setTimeout(() => {
         timer = null;
         if (closed || res.writableEnded || res.destroyed) { cleanup(); return; }
         const ev = stream.events[idx];
         res.write(`data: ${JSON.stringify(ev)}\n\n`);
-        idx++;
-        if (idx >= stream.events.length) {
-          if (!stream.loop) {
-            closeStream();
-            return;
-          }
-          idx = 0;
+        sent++;
+        idx = (idx + 1) % stream.events.length;
+        // The last event of a finite stream ends the response at once: no trailing wait.
+        if (sent >= total) {
+          closeStream();
+          return;
         }
-        scheduleNext();
-      }, stream.interval);
+        scheduleNext(stream.interval);
+      }, wait);
     };
 
-    scheduleNext();
+    scheduleNext(stream.delay ?? stream.interval);
   };
 
   /**
    * The request is not in the contract: record it and answer 404 (log) or an empty 200 (stub).
    * `error`/`shape` override the message and the stub body (an empty `shape: object` singleton).
    */
-  const miss = (req, res, url, status = 404, extraHeaders = {}, { error = null, shape = null, fields = {} } = {}) => {
+  const miss = (h, req, res, url, status = 404, extraHeaders = {}, { error = null, shape = null, fields = {} } = {}) => {
+    const { state } = h;
     const stub = onMiss === 'stub';
     const entry = misses.record({ method: req.method, pathname: url.pathname, query: url.searchParams, headers: req.headers, status: stub ? 200 : status });
     const gap = missKey(req.method, url.pathname);
@@ -307,16 +328,67 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
   };
 
   /** Milliseconds a contract answer waits: the endpoint's `latency:` wins over `serve --latency`. */
-  const latencyFor = (pathname) => state.engine.match(pathname)?.ep.latency ?? latency;
+  const latencyFor = (h, pathname) => h.state.engine.match(pathname)?.ep.latency ?? latency;
+
+  /** Scenario names a request may pick (by file and by `name:`), for the unknown-world 404. */
+  const worldNames = () => scenarioAliases(available);
+
+  /** The scenario file a world name picks, or null. */
+  const worldFile = (name) => {
+    // Re-read the folder only for a name the cached list lacks (a scenario added after start):
+    // a native app sending the header on every request must not re-parse every scenario each time.
+    if (!available[name]) available = listScenarios(scenariosDir);
+    return available[name] ?? null;
+  };
+
+  /**
+   * Which world answers: `/__world/<name>/rest` (the prefix is stripped) and/or `X-Atrezzo-Scenario`.
+   * Both naming different scenarios is ambiguous (400); two aliases of the same file (file name and
+   * `name:`) are one world. A name no scenario has is a 404 (never a gap); neither ⇒ the default
+   * world, exactly as before. The default world's own name shares its state.
+   */
+  const resolveWorld = (req, url) => {
+    let fromPrefix = null;
+    const m = /^\/__world\/([^/]+)(\/.*)?$/.exec(url.pathname);
+    if (m) {
+      fromPrefix = decodeURIComponent(m[1]);
+      url.pathname = m[2] ?? '/';
+    }
+    const rawHeader = req.headers['x-atrezzo-scenario'];
+    const fromHeader = typeof rawHeader === 'string' && rawHeader.trim() ? rawHeader.trim() : null;
+    if (!fromPrefix && !fromHeader) return { h: main };
+    const unknown = (name, via) => ({ error: 404, body: { error: `unknown world "${name}" (${via}); no scenario with that name in ${scenariosDir}`, atrezzo: { worlds: worldNames() } } });
+    const prefixFile = fromPrefix ? worldFile(fromPrefix) : null;
+    if (fromPrefix && !prefixFile) return unknown(fromPrefix, '/__world/<name> prefix');
+    const headerFile = fromHeader ? worldFile(fromHeader) : null;
+    if (fromHeader && !headerFile) return unknown(fromHeader, 'X-Atrezzo-Scenario header');
+    if (prefixFile && headerFile && prefixFile !== headerFile) {
+      return { error: 400, body: { error: `ambiguous world: the path prefix names "${fromPrefix}" and X-Atrezzo-Scenario names "${fromHeader}", two different scenarios (${basename(prefixFile)}, ${basename(headerFile)}); send one, or names of the same scenario in both` } };
+    }
+    const file = prefixFile ?? headerFile;
+    if (file === main.state.file) return { h: main, scoped: true };
+    if (!worlds.has(file)) worlds.set(file, { state: buildState(file, resolvedFixturesDir), streams: new Set() });
+    return { h: worlds.get(file), scoped: true };
+  };
+
+  const summaryOf = (h) => {
+    const out = summary(h.state, available, generatedDir, misses, latency);
+    if (h === main && worlds.size) out.worlds = [...worlds.values()].map((w) => w.state.dataset.scenario).sort(); // only when used
+    return out;
+  };
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     try {
       // Every request the app makes, as the mock sees it (harvest uses it to tell whether a view advanced).
-      if (req.method !== 'OPTIONS' && !url.pathname.startsWith('/__atrezzo/')) onRequest({ method: req.method, pathname: url.pathname });
-      if (req.method === 'OPTIONS') return send(res, 204, '', { 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE', 'access-control-allow-headers': 'content-type, authorization, prefer' });
+      if (req.method === 'OPTIONS') return send(res, 204, '', { 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE', 'access-control-allow-headers': 'content-type, authorization, prefer, x-atrezzo-scenario' });
+      const world = resolveWorld(req, url);
+      if (world.error) return send(res, world.error, world.body, JSON_CT);
+      const h = world.h;
+      const { state } = h;
+      if (!url.pathname.startsWith('/__atrezzo/')) onRequest({ method: req.method, pathname: url.pathname });
       if (url.pathname === '/__atrezzo/state' && req.method === 'GET') {
-        return send(res, 200, summary(state, available, generatedDir, misses, latency), JSON_CT);
+        return send(res, 200, summaryOf(h), JSON_CT);
       }
       if (url.pathname === '/__atrezzo/misses') {
         if (req.method === 'GET') {
@@ -328,48 +400,56 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       }
       if (url.pathname === '/__atrezzo/reload') {
         if (req.method !== 'POST') return send(res, 405, { error: 'use POST' }, { ...JSON_CT, allow: 'POST' });
-        const nextState = buildState(pick(state.dataset.scenario), resolvedFixturesDir);
-        closeAllStreams();
-        state = nextState;
-        log(`reload → ${state.dataset.scenario} (hash ${state.dataset.hash})`);
-        return send(res, 200, summary(state, available, generatedDir, misses, latency), JSON_CT);
+        const nextState = buildState(world.scoped ? state.file : pick(state.dataset.scenario), resolvedFixturesDir);
+        closeAllStreams(h);
+        h.state = nextState;
+        // An unscoped reload re-reads every file: the other worlds are rebuilt on their next request.
+        if (h === main && !world.scoped) { for (const w of worlds.values()) closeAllStreams(w); worlds.clear(); }
+        log(`reload → ${h.state.dataset.scenario} (hash ${h.state.dataset.hash})`);
+        return send(res, 200, summaryOf(h), JSON_CT);
       }
       if (url.pathname === '/__atrezzo/reset') {
         if (req.method !== 'POST') return send(res, 405, { error: 'use POST' }, { allow: 'POST' });
         const body = await readBody(req);
-        const name = body.scenario ?? url.searchParams.get('scenario') ?? state.dataset.scenario;
-        const nextState = buildState(pick(name), resolvedFixturesDir);
-        closeAllStreams();
-        state = nextState;
-        log(`reset → ${state.dataset.scenario}`);
-        return send(res, 200, summary(state, available, generatedDir, misses, latency), JSON_CT);
+        const asked = body.scenario ?? url.searchParams.get('scenario') ?? null;
+        // A world picked by prefix/header resets itself; it cannot become another scenario.
+        if (world.scoped && asked && available[asked] !== state.file) {
+          return send(res, 400, { error: `world "${state.dataset.scenario}" cannot switch to scenario "${asked}" on reset; address that world instead (/__world/${asked}/… or X-Atrezzo-Scenario: ${asked})` }, JSON_CT);
+        }
+        const nextState = buildState(world.scoped ? state.file : pick(asked ?? state.dataset.scenario), resolvedFixturesDir);
+        closeAllStreams(h);
+        h.state = nextState;
+        log(`reset → ${h.state.dataset.scenario}`);
+        return send(res, 200, summaryOf(h), JSON_CT);
       }
       if (url.pathname.startsWith('/__atrezzo/')) return send(res, 404, { error: `unknown control route ${url.pathname} (available: state, reset, reload, misses)` }, JSON_CT);
       if (req.method === 'GET' || req.method === 'HEAD') {
-        const stream = matchStream(url.pathname);
-        if (stream) return serveStream(req, res, stream);
+        const stream = matchStream(h, url.pathname);
+        if (stream) return serveStream(h, req, res, stream);
       }
       const body = isMutation(req.method) ? await readBody(req) : undefined;
       const r = state.engine.handle({ method: req.method, pathname: url.pathname, query: url.searchParams, headers: req.headers, body });
       // A matched route with an undeclared method is a gap too (405).
-      if (r && r.status === 405) return miss(req, res, url, 405, { allow: r.headers?.allow ?? 'GET' });
-      if (!r && matchStream(url.pathname) && req.method !== 'GET' && req.method !== 'HEAD') {
-        return miss(req, res, url, 405, { allow: 'GET' });
+      if (r && r.status === 405) return miss(h, req, res, url, 405, { allow: r.headers?.allow ?? 'GET' });
+      if (!r && matchStream(h, url.pathname) && req.method !== 'GET' && req.method !== 'HEAD') {
+        return miss(h, req, res, url, 405, { allow: 'GET' });
       }
       // Only contract answers wait: static files, control routes and gaps answer immediately.
       if (r) {
-        const ms = latencyFor(url.pathname);
+        // A write's own `latency:` (rule or matched case) wins over the endpoint's and `--latency`.
+        const ms = r.latency ?? latencyFor(h, url.pathname);
         if (ms > 0) await sleep(ms);
       }
       if (r?.miss) {
         // An undeclared PostgREST function keeps PostgREST's code and message next to the gap.
         const fields = r.body.code ? { code: r.body.code, message: r.body.message } : {};
-        return miss(req, res, url, 404, {}, { error: r.body.error, shape: 'detail', fields });
+        return miss(h, req, res, url, 404, {}, { error: r.body.error, shape: 'detail', fields });
       }
       if (r) {
         if (misses.resolve(req.method, url.pathname)) log(`gap ${missKey(req.method, url.pathname)} resolved`);
         log(`${req.method} ${url.pathname}${safeSearch(url.searchParams)} → ${r.status}`);
-        return send(res, r.status, r.body, r.headers, r.hasBody ?? r.body !== null);
+        const body = r.encoding === 'base64' && typeof r.body === 'string' ? Buffer.from(r.body, 'base64') : r.body;
+        return send(res, r.status, body, r.headers, r.hasBody ?? r.body !== null);
       }
       if (staticDir && (req.method === 'GET' || req.method === 'HEAD')) {
         const root = resolve(staticDir);
@@ -388,7 +468,7 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       if ((req.method === 'GET' || req.method === 'HEAD') && ASSET.test(url.pathname)) {
         return send(res, 404, { error: `${url.pathname} does not exist${staticDir ? ' in the static directory' : ''}` }, JSON_CT);
       }
-      return miss(req, res, url);
+      return miss(h, req, res, url);
     } catch (e) {
       const status = e instanceof AtrezzoError ? 400 : 500;
       return send(res, status, { error: e.message }, { 'content-type': 'application/json; charset=utf-8' });
@@ -397,7 +477,7 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
 
   return {
     server,
-    get state() { return state; },
+    get state() { return main.state; },
     latency,
     misses,
     listen(port = 4010, host = '127.0.0.1') {
@@ -407,7 +487,7 @@ export function createMockServer({ scenariosDir, scenario, staticDir = null, gen
       });
     },
     close() {
-      closeAllStreams();
+      closeEveryStream();
       return new Promise((ok) => { server.closeAllConnections?.(); server.close(() => ok()); });
     },
   };

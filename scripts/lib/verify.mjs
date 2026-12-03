@@ -445,6 +445,11 @@ async function openStep(pw, url, step, headers, storageScript) {
  */
 export async function runVerify(flow, opts) {
   const { url, driver = 'http', diagnose: wantDiag = false, strictConsole = false, clickTimeout: optClickTimeout, fetchImpl = fetch, cwd = process.cwd() } = opts;
+  // No DOM to look at (a native app): selector-only assertions become SKIP, `data` ones still run.
+  const skipDom = Boolean(opts.skipDom) || flow.dom === false;
+  if (skipDom && driver !== 'http') {
+    throw new AtrezzoError('--no-dom (or flow dom: false) requires --driver http: a browser run must check the DOM', { exitCode: EXIT.INVALID });
+  }
   const probeLimits = { ...PROBE_LIMITS, ...opts.probeLimits };
   if (strictConsole && driver !== 'playwright') {
     throw new AtrezzoError('--strict-console requires --driver playwright (the http driver has no browser console)', { exitCode: EXIT.INVALID });
@@ -607,7 +612,10 @@ export async function runVerify(flow, opts) {
           } else if (ctx.items) {
             row.obtained = ctx.matched;
           } else {
-            row.note = 'no "data": the http driver cannot count a selector; add data.request or use --driver playwright';
+            if (skipDom) {
+              row.status = 'SKIP';
+              row.note = 'DOM assertion skipped (--no-dom): the UI was not verified';
+            } else row.note = 'no "data": the http driver cannot count a selector; add data.request or use --driver playwright';
             rows.push(row);
             stepCtxs.push(null);
             continue;
@@ -732,9 +740,14 @@ export async function runVerify(flow, opts) {
 
   const ko = rows.filter((r) => r.status === 'KO').length;
   const nv = rows.filter((r) => r.status === 'N/V').length;
-  const exitCode = ko ? EXIT.FAIL : nv || !rows.length ? EXIT.UNVERIFIABLE : EXIT.OK;
+  const skipped = rows.filter((r) => r.status === 'SKIP').length;
+  const verified = rows.length - nv - skipped;
+  // A skipped DOM check is never a pass: with nothing else verified the run is NOT VERIFIED (2).
+  const exitCode = ko ? EXIT.FAIL : nv || !verified ? EXIT.UNVERIFIABLE : EXIT.OK;
+  if (skipped) warnings.push(`${skipped} DOM assertion${skipped === 1 ? '' : 's'} skipped (--no-dom / dom: false): this run verifies HTTP/mock data only, not the UI`);
   const shownHeaders = maskHeaders(mergeHeaders(flowHeaders, runHeaders, ...flow.steps.map((st) => st.headers)));
   const out = { rows, steps: stepResults, exitCode, warnings, scenario: flow.scenario?.name ?? null, seed: flow.scenario?.seed ?? null, url, driver, viewport: flow.viewport ?? null, headers: shownHeaders };
+  if (skipDom) { out.dom = 'skipped'; out.skipped = skipped; }
   // keys only: a storage value may be a session
   if (anyStorage && driver === 'playwright') out.storage = storageKeys(mergeStorage(flowStorage, ...flow.steps.map((st) => st.storage)));
   return out;
@@ -757,7 +770,11 @@ export function formatReport(result) {
   });
   const ok = result.rows.filter((r) => r.status === 'OK').length;
   const ko = result.rows.filter((r) => r.status === 'KO').length;
-  const nv = result.rows.length - ok - ko;
-  out.push('', `${ok} OK · ${ko} KO · ${nv} not verified → ${result.exitCode === 0 ? 'GREEN' : result.exitCode === 1 ? 'RED' : 'NOT VERIFIED'}`);
+  const skipped = result.rows.filter((r) => r.status === 'SKIP').length;
+  const nv = result.rows.length - ok - ko - skipped;
+  const verdict = result.exitCode === 0 ? 'GREEN' : result.exitCode === 1 ? 'RED' : 'NOT VERIFIED';
+  const domNote = result.dom === 'skipped' ? ` · ${skipped} skipped (DOM)` : '';
+  const scope = result.dom === 'skipped' && result.exitCode === 0 ? ' (HTTP/data only; UI not verified)' : '';
+  out.push('', `${ok} OK · ${ko} KO · ${nv} not verified${domNote} → ${verdict}${scope}`);
   return out.join('\n');
 }

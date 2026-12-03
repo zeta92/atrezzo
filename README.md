@@ -181,6 +181,15 @@ Full syntax and validation rules live in [`references/scenario.md`](references/s
 - **PostgREST functions (`rpc`)**: declare `rpc: { is_feature_on: { body: true } }` so `serve` and MSW handlers answer `POST /rest/v1/rpc/is_feature_on` (and `/rpc/is_feature_on`). Add `match: { feature: beta }` to answer only that argument (anything else is `400`); an undeclared function is a `404` gap in `atrezzo misses`.
 - **Passthrough-and-patch (`record` and `passthrough`)**: capture a real HTTP response into `atrezzo/fixtures/<name>.json` (`atrezzo record <url> --scenario <file> --endpoint <path>`) storing `{ status, contentType, hasBody, body, headers? }` with only a fixed allowlist of standard, non-identifying response headers saved (`etag`, `last-modified`, `cache-control`, `expires`, `vary`, `content-language`, `retry-after`), while request headers and every other response header (credentials, `location`, `content-disposition`, arbitrary `x-*`, transport headers) are omitted and reported by name only (never their values), then override specific fields with dot-paths (`passthrough: { fixture: api-item, patch: { "details.0.locked": true } }`).
 - **Endpoint response headers (`headers`)**: declare custom HTTP response headers on an endpoint (`headers: { x-ratelimit-limit: "5", set-cookie: ["sid=…; Path=/; HttpOnly", "refresh=…; Path=/; HttpOnly"] }`), in a passthrough fixture's `headers` map, or on a declared write outcome (`writes.*.expect.headers`, including per-branch `cases`); endpoint values override ordinary fixture headers, `set-cookie` arrays append fixture then endpoint, hop-by-hop/derived headers are rejected, and `GET /__atrezzo/state` exposes header names only.
+- **Field-feedback additions** (details in [`references/scenario.md`](references/scenario.md)):
+  - `world.<entity>.ids: uuid` gives deterministic UUID primary keys derived from the seed (stable across resets; explicit `ids: [...]` lists still work).
+  - Binary passthrough fixtures (`bodyBase64` or `bodyFile` in the fixture JSON) are served as the exact bytes (protobuf, images) with their `content-type` and `content-length`, never JSON-stringified.
+  - Finite SSE streams: `streams.<path>.count` emits N events then closes, `retry` sends `retry: <ms>` first, `delay` sets the wait before the first event.
+  - `writes.<route>.latency` (and per `cases` branch) delays one write; combined with `expect: { status: 500 | 401, body }` and `mutate: false` it reproduces failing and slow writes without a proxy.
+  - Several worlds on one `serve`: `X-Atrezzo-Scenario: <name>` or the `/__world/<name>/…` path prefix picks a scenario per request, each with its own writes; no header ⇒ the default world.
+  - `extends: <parent>` inherits a scenario (deep merge of maps, `null` deletes, lists replace, `endpoints` merge by `path`, `{ path, remove: true }`), with clear missing-parent and cycle errors.
+  - Relative dates `now+2d`, `now-3h`, `now+1w-12h` in any scenario value, resolved against the scenario's `now` (UTC, ISO 8601 with milliseconds).
+  - `verify --driver http --no-dom` (or flow `dom: false`) for apps without a DOM: selector-only assertions are `SKIP` (never `OK`), `data` checks still run, and the summary says `UI not verified`.
 - **Verification flow controls (`redirects_to`, `click`, console capture)**: under `--driver playwright`, flow steps can declare `redirects_to: /login` (or `allow_redirect: true`) to assert on a redirect destination, and `click: "<selector>"` (or a list `[sel1, sel2]`, with `click_timeout`, default `5000` ms) to open tabs or disclosures before `expect` runs. Uncaught `pageerror` exceptions always fail the step (`page-error`), while `console.error` emits `WARNING` unless `--strict-console` is passed (`console-error`).
 
 ### Commands
@@ -300,8 +309,8 @@ node scripts/cli.mjs serve [--scenario demo] [--port 4010] [--static dir] [--sce
 node scripts/cli.mjs misses [--json] [--clear]
 node scripts/cli.mjs harvest <url> --scenario <file> [--storage <file.json|@->] [--until <css|text=…>] [--rounds 5] [--types <file.ts>] [--write]
 node scripts/cli.mjs record <url> --scenario <file> --endpoint <path> [--fixture <name>] [--header "Name: value"|@-]… [--write]
-node scripts/cli.mjs verify <flow.yaml> [--url …] [--driver http|playwright] [--header "Name: value"|@-]… [--click-timeout <ms>] [--diagnose] [--strict-console] [--no-reset] [--json]
-node scripts/cli.mjs doctor [--dir .] [--scenarios dir] [--fixtures dir]
+node scripts/cli.mjs verify <flow.yaml> [--url …] [--driver http|playwright] [--header "Name: value"|@-]… [--click-timeout <ms>] [--diagnose] [--strict-console] [--no-reset] [--no-dom] [--json]
+node scripts/cli.mjs doctor [--dir .] [--scenarios dir] [--fixtures dir] [--port n] [--host 127.0.0.1]
 ```
 
 - `init` detects a monorepo (pnpm/npm/yarn workspaces, turbo, nx, lerna) or `client/`+`server/` folders, the runtime, and the `baseUrl` the front end calls, and **prints what it found, why, and which alternatives there were**. With two front ends or none, it does not guess: candidate table and exit 2.
@@ -340,6 +349,8 @@ scenario."* — writes the world, projects it, and captures the screen with the 
 |---|---|---|
 | Exit `2`, `not verifiable` | Nothing answers on the flow's `base_url`, or Playwright/Chromium is missing | Start `serve` on that port (`--url` to point elsewhere); set `ATREZZO_CHROME` to a browser |
 | Exit `0` but the app renders nothing | `serve` is not serving your front end, or the app calls a different origin | `serve --static <app dir>`, and check the app's base URL |
+| `serve` exits with `Cannot listen on 127.0.0.1:4010: port 4010 is in use …` | Another process holds the port; the message says whether it is an `atrezzo serve` (and which scenario) or something else | Reuse that `serve` (`POST /__atrezzo/reset` to switch), stop it (`lsof -nP -iTCP:4010 -sTCP:LISTEN`), or `--port <free port>`; `atrezzo doctor --port 4010` diagnoses it beforehand |
+| `doctor` reports `Node X (supported: >= 22; …)` as an error | Node older than 22 | Install Node 22 or 24 (the versions CI tests) |
 | `doctor` says the generated files are stale | The scenario changed after `atrezzo world` | Run `atrezzo world <scenario>.yaml` and commit the result |
 | A route answers 404 with `"atrezzo":{"miss":true,…}` | The app asked for something no scenario declares | `atrezzo misses`, add the endpoint, `POST /__atrezzo/reload` |
 
